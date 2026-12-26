@@ -245,7 +245,7 @@ def recover_wifi() -> int:
                 pass
             break
 
-    # Nunca invocar /etc/rc.d/init.d/networkmanager desde aquí (evita recursión infinita al arrancar NM).
+    # Nunca reiniciar el script init de NetworkManager desde aquí (evita recursión infinita al arrancar NM).
     # Solo reactivar la radio vía nmcli si NetworkManager ya está corriendo.
     if shutil.which("nmcli"):
         try:
