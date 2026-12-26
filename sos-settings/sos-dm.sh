@@ -1,0 +1,142 @@
+#!/bin/bash
+# MyKOS SOS — Gestor Ligero de Inicio de Sesión Gráfico (sos-dm)
+# Se ejecuta desde /etc/inittab en el sistema instalado en disco:
+#   1:2345:respawn:/usr/local/bin/sos-dm
+# Arranca un único servidor Xorg como root por ciclo y lanza primero `sos-login`
+# y a continuación la sesión XFCE del usuario autenticado sobre el mismo DISPLAY :0
+# (sin reiniciar Xorg ni chocar con permisos de consola de Xorg.wrap).
+
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LANG="es_ES.UTF-8"
+
+LOG="/var/log/sos-dm.log"
+RESULT_FILE="/run/sos-login-user"
+SESSION_SH="/run/sos-dm-session.sh"
+DM_AUTH="/run/sos-dm.Xauthority"
+
+exec >> "$LOG" 2>&1
+
+mkdir -p -m 1777 /tmp/.ICE-unix /tmp/.X11-unix /tmp 2>/dev/null || true
+chmod 666 /dev/dri/* /dev/fb* 2>/dev/null || true
+
+# Asegurar que udev haya terminado de registrar ratón/teclado USB antes de levantar Xorg
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm trigger --action=add --subsystem-match=input --subsystem-match=drm --subsystem-match=graphics 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+XORG_BIN="/usr/libexec/Xorg"
+[ ! -x "$XORG_BIN" ] && XORG_BIN="/usr/bin/Xorg"
+
+cat > "$SESSION_SH" << 'EOS'
+#!/bin/bash
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LANG="es_ES.UTF-8"
+
+RESULT_FILE="/run/sos-login-user"
+DM_AUTH="/run/sos-dm.Xauthority"
+
+setxkbmap es 2>/dev/null || true
+xset s off -dpms 2>/dev/null || true
+
+rm -f "$RESULT_FILE"
+/usr/local/bin/sos-login --result-file "$RESULT_FILE"
+RC=$?
+
+RESULT_LINE=""
+[ -s "$RESULT_FILE" ] && RESULT_LINE="$(head -n 1 "$RESULT_FILE" | tr -d '\r\n')"
+
+if [ "$RESULT_LINE" = "ACTION:POWEROFF" ] || [ "$RC" -eq 10 ] || \
+   [ "$RESULT_LINE" = "ACTION:REBOOT" ]   || [ "$RC" -eq 11 ] || \
+   [ "$RESULT_LINE" = "ACTION:SUSPEND" ]  || [ "$RC" -eq 12 ]; then
+    exit "$RC"
+fi
+
+if [[ "$RESULT_LINE" == LOGIN:* ]]; then
+    LOGIN_USER="$(printf '%s' "${RESULT_LINE#LOGIN:}" | tr -cd 'a-zA-Z0-9_-')"
+    rm -f "$RESULT_FILE"
+    if [ -n "$LOGIN_USER" ] && id "$LOGIN_USER" >/dev/null 2>&1; then
+        USER_UID="$(id -u "$LOGIN_USER")"
+        USER_GID="$(id -g "$LOGIN_USER")"
+        USER_HOME="$(getent passwd "$LOGIN_USER" 2>/dev/null | cut -d: -f6)"
+        [ -z "$USER_HOME" ] && USER_HOME="/home/$LOGIN_USER"
+
+        mkdir -p "/tmp/runtime-${USER_UID}"
+        chown "${USER_UID}:${USER_GID}" "/tmp/runtime-${USER_UID}"
+        chmod 700 "/tmp/runtime-${USER_UID}"
+
+        if [ -f "$DM_AUTH" ]; then
+            cp -f "$DM_AUTH" "$USER_HOME/.Xauthority"
+            chown "${USER_UID}:${USER_GID}" "$USER_HOME/.Xauthority"
+            chmod 600 "$USER_HOME/.Xauthority"
+            cp -f "$DM_AUTH" /root/.Xauthority 2>/dev/null || true
+        fi
+
+        touch "/tmp/.sos-autostartx-${USER_UID}"
+        chown "${USER_UID}:${USER_GID}" "/tmp/.sos-autostartx-${USER_UID}" 2>/dev/null || true
+        rm -f "/tmp/.sos-logout-${USER_UID}"
+
+        echo "[sos-dm] Abriendo escritorio XFCE para '${LOGIN_USER}' sobre DISPLAY=${DISPLAY:-:0}..."
+        su - "$LOGIN_USER" -c "export DISPLAY='${DISPLAY:-:0}' XAUTHORITY='${USER_HOME}/.Xauthority' XDG_RUNTIME_DIR='/tmp/runtime-${USER_UID}'; exec /bin/sh '${USER_HOME}/.xinitrc'"
+        echo "[sos-dm] Sesión de '${LOGIN_USER}' finalizada."
+    fi
+fi
+exit 0
+EOS
+chmod 755 "$SESSION_SH"
+
+FAIL_COUNT=0
+LAST_START=0
+
+while true; do
+    NOW="$(date +%s)"
+    if [ $((NOW - LAST_START)) -lt 5 ]; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    else
+        FAIL_COUNT=0
+    fi
+    LAST_START="$NOW"
+
+    # Salvavidas: si Xorg falla 4 veces seguidas en <5s, caer a consola tty1 estándar
+    if [ "$FAIL_COUNT" -ge 4 ]; then
+        echo "[sos-dm] Demasiados fallos seguidos de Xorg; cayendo a agetty en tty1..."
+        exec /sbin/agetty --noclear tty1 9600
+    fi
+
+    rm -f "$DM_AUTH" "$RESULT_FILE" /tmp/.X0-lock 2>/dev/null || true
+    COOKIE="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    [ -z "$COOKIE" ] && COOKIE="a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    xauth -f "$DM_AUTH" add :0 . "$COOKIE" 2>/dev/null || true
+    chmod 644 "$DM_AUTH" 2>/dev/null || true
+    export XAUTHORITY="$DM_AUTH"
+
+    echo "[sos-dm] Iniciando servidor Xorg ($XORG_BIN) y pantalla sos-login ($(date))..."
+    /usr/bin/xinit "$SESSION_SH" -- "$XORG_BIN" :0 vt1 -keeptty -nolisten tcp -auth "$DM_AUTH"
+    RC=$?
+
+    RESULT_LINE=""
+    [ -s "$RESULT_FILE" ] && RESULT_LINE="$(head -n 1 "$RESULT_FILE" | tr -d '\r\n')"
+    rm -f "$RESULT_FILE"
+
+    if [ "$RESULT_LINE" = "ACTION:POWEROFF" ] || [ "$RC" -eq 10 ]; then
+        echo "[sos-dm] Apagando equipo..."
+        sync
+        /sbin/poweroff || /sbin/shutdown -h now
+        sleep 5
+        continue
+    elif [ "$RESULT_LINE" = "ACTION:REBOOT" ] || [ "$RC" -eq 11 ]; then
+        echo "[sos-dm] Reiniciando equipo..."
+        sync
+        /sbin/reboot || /sbin/shutdown -r now
+        sleep 5
+        continue
+    elif [ "$RESULT_LINE" = "ACTION:SUSPEND" ] || [ "$RC" -eq 12 ]; then
+        echo "[sos-dm] Suspendiendo equipo..."
+        sync
+        [ -w /sys/power/state ] && echo mem > /sys/power/state 2>/dev/null || true
+        sleep 1
+        continue
+    fi
+
+    sleep 1
+done

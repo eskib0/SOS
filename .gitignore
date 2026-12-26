@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.bak-*
+*~
+.DS_Store
+dist/
+*.iso
+*.img
+*.gguf
+sos-iso/generic-libs/

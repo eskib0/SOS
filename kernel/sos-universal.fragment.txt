@@ -1,0 +1,82 @@
+# ============================================================
+# sos-universal.fragment — Drivers universales para SOS (v2)
+# Actualizado: 2026-12-13 · Verificado contra config-sos-6.16.1
+#
+# OBJETIVO: que el kernel de SOS arranque y funcione en cualquier
+# PC x86_64 (torres viejas de 4 núcleos, portátiles Lenovo
+# ThinkPad/IdeaPad, HP, VMs), sin exigir CPU moderna.
+# Todo como módulo (=m) salvo booleanos/IKCONFIG, para no inflar
+# la imagen del kernel.
+#
+# APLICAR (desde el árbol de fuentes del kernel de SOS):
+#   scripts/kconfig/merge_config.sh .config sos-universal.fragment.txt
+#   make -j$(nproc)
+#
+# NOTA: Ejecutar merge_config.sh SIN -m para que ejecute olddefconfig
+#       y avise si alguna opción no entra por dependencias.
+#       Recuerda incluir los blobs necesarios en /lib/firmware
+#       (radeon, b43, brcm, rtlwifi, iwlwifi, etc.).
+# ============================================================
+
+# --- Gráficos: GPUs AMD/ATI antiguas (series R5/R6/HD, pre-GCN) ---
+CONFIG_DRM_RADEON=m
+
+# --- Gráficos: entornos virtualizados (QEMU, VirtualBox, VMware) ---
+# (CONFIG_DRM_VIRTIO_GPU=y y CONFIG_DRM_SIMPLEDRM=y ya están activos)
+CONFIG_DRM_QXL=m
+CONFIG_DRM_BOCHS=m
+CONFIG_DRM_VMWGFX=m
+
+# --- Wi-Fi: Broadcom y Realtek (portátiles antiguos y USB dongles) ---
+CONFIG_B43=m
+CONFIG_BRCMSMAC=m
+CONFIG_BRCMFMAC=m
+CONFIG_BRCMFMAC_PCIE=y
+CONFIG_BRCMFMAC_USB=y
+CONFIG_RTL8187=m
+CONFIG_RTL8XXXU=m
+
+# --- Ethernet: Atheros, Intel y adaptadores USB / tethering móvil ---
+CONFIG_ATL1=m
+CONFIG_ATL2=m
+CONFIG_ATL1E=m
+CONFIG_ATL1C=m
+CONFIG_ALX=m
+CONFIG_IGB=m
+CONFIG_IGC=m
+CONFIG_USB_RTL8152=m
+CONFIG_USB_USBNET=m
+CONFIG_USB_NET_CDCETHER=m
+CONFIG_USB_NET_RNDIS_HOST=m
+
+# --- Portátiles Lenovo (ThinkPad + IdeaPad) y touchpads ---
+CONFIG_THINKPAD_ACPI=m
+CONFIG_THINKPAD_LMI=m
+CONFIG_IDEAPAD_LAPTOP=m
+CONFIG_MOUSE_PS2_ELANTECH=y
+CONFIG_I2C_HID_ACPI=m
+CONFIG_HID_MULTITOUCH=m
+
+# --- Almacenamiento: IDE/PATA viejo, USB 3.0 UAS y RAID/SCSI ---
+CONFIG_ATA_GENERIC=y
+CONFIG_USB_UAS=m
+CONFIG_MEGARAID_SAS=m
+CONFIG_MEGARAID_LEGACY=m
+CONFIG_SCSI_AIC79XX=m
+
+# --- Lectores de tarjetas SD (incluyendo Realtek PCIe en Lenovo) ---
+CONFIG_MMC=m
+CONFIG_MMC_BLOCK=m
+CONFIG_MMC_SDHCI=m
+CONFIG_MMC_SDHCI_PCI=m
+CONFIG_MMC_SDHCI_ACPI=m
+CONFIG_MISC_RTSX_PCI=m
+CONFIG_MMC_REALTEK_PCI=m
+
+# --- Sistemas de archivos externos (pendrives/discos Windows) ---
+CONFIG_EXFAT_FS=m
+CONFIG_NTFS3_FS=m
+
+# --- Diagnóstico: config embebida en el kernel (ya activa, asegurada) ---
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y

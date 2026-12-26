@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+LLM_URL = "http://127.0.0.1:8080/v1/chat/completions"
+LLM_MODEL = "sos-centinela"
+CORTEX_DIR = "/opt/sos/cortex"
+INDEX_PATH = os.path.join(CORTEX_DIR, ".index.json")
+
+ES_EN_MAP = {
+    "red": ["network", "interface", "ifconfig", "ip", "ipv4"],
+    "estatica": ["static", "ipv4-static", "ifconfig.eth0", "prefix", "gateway"],
+    "estatico": ["static", "ipv4-static", "ifconfig.eth0"],
+    "ip": ["ip", "ipv4", "ipv4-static", "ifconfig", "prefix", "broadcast"],
+    "interfaz": ["interface", "ifconfig", "eth0", "network", "udev"],
+    "dns": ["resolv.conf", "nameserver", "dns", "hosts"],
+    "puerta": ["gateway", "route"],
+    "enlace": ["gateway", "network"],
+    "arranque": ["boot", "bootscripts", "inittab", "grub", "init.d", "rc.d"],
+    "inicio": ["boot", "inittab", "init.d", "rc.d", "sysvinit"],
+    "servicio": ["bootscripts", "init.d", "rc.d", "sysvinit", "daemon"],
+    "servicios": ["bootscripts", "init.d", "rc.d", "sysvinit"],
+    "demonio": ["daemon", "init.d", "sysvinit"],
+    "kernel": ["kernel", "linux", "menuconfig", "vmlinuz", "modules"],
+    "nucleo": ["kernel", "linux", "menuconfig", "vmlinuz"],
+    "disco": ["fstab", "mount", "partition", "filesystem", "grub"],
+    "particion": ["partition", "fstab", "mount", "ext4"],
+    "montar": ["mount", "fstab", "filesystem"],
+    "reloj": ["clock", "hwclock", "utc", "localtime", "timezone"],
+    "hora": ["clock", "hwclock", "timezone"],
+    "teclado": ["console", "keymap", "loadkeys", "font"],
+    "idioma": ["locale", "lc_all", "lang", "profile"],
+    "usuario": ["passwd", "shadow", "group", "login", "root"],
+    "contrasena": ["passwd", "shadow", "root"],
+    "registros": ["sysklogd", "syslog", "log", "dmesg"],
+    "logs": ["sysklogd", "syslog", "log", "dmesg"],
+    "dispositivos": ["udev", "devtmpfs", "rules", "mknod"],
+    "consola": ["console", "inittab", "agetty", "tty"],
+    "sistema": ["system", "sos", "sysvinit", "entorno"],
+    "modelo": ["sos-llm", "llama-server", "model"],
+}
+
+FORBIDDEN_TERMS = (
+    "systemctl",
+    "systemd",
+    "bootproto",
+    "ipaddr",
+    "netmask",
+    "nmcli",
+    "netplan",
+    "apt-get",
+    "yum ",
+    "dnf ",
+)
+
+
+def normalize(text):
+    text = text.lower()
+    for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ñ", "n")):
+        text = text.replace(a, b)
+    return text
+
+
+def tokenize(text):
+    text = normalize(text)
+    raw = re.findall(r"[a-z0-9][a-z0-9._/-]{1,}", text)
+    tokens = []
+    for tok in raw:
+        tokens.append(tok)
+        if any(c in tok for c in (".", "/", "-", "_")):
+            for part in re.split(r"[./_-]+", tok):
+                if len(part) >= 2:
+                    tokens.append(part)
+    return tokens
+
+
+STOPWORDS = {
+    "lfs", "12.4", "12", "como", "para", "que", "cual", "debe", "esta", "este",
+    "una", "uno", "los", "las", "del", "con", "por", "sin", "sobre", "etc",
+    "se", "en", "el", "la", "de", "un", "es", "ir", "usa",
+    "archivo", "fichero", "configura", "configurar", "estructurado",
+}
+
+
+def expand_query_tokens(query):
+    base = tokenize(query)
+    expanded = []
+    for tok in base:
+        if tok not in STOPWORDS:
+            expanded.append(tok)
+        if tok in ES_EN_MAP:
+            expanded.extend(ES_EN_MAP[tok])
+    return list(dict.fromkeys(expanded))
+
+
+def load_index():
+    if not os.path.exists(INDEX_PATH):
+        sys.stderr.write(f"Error: no existe el índice del Cortex en {INDEX_PATH}\n")
+        sys.exit(1)
+    with open(INDEX_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_note_body(rel_path):
+    abs_path = os.path.join(CORTEX_DIR, rel_path)
+    with open(abs_path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    if raw.startswith("---\n"):
+        parts = raw.split("\n---\n", 1)
+        if len(parts) == 2:
+            raw = parts[1].strip()
+    # Quitar sección final de enlaces relacionados para no meter ruido al prompt
+    raw = re.split(r"\n---\n## Enlaces relacionados", raw, maxsplit=1)[0].strip()
+    return raw
+
+
+def search_cortex(query, top_k=5):
+    index = load_index()
+    terms = expand_query_tokens(query)
+    q_norm = normalize(query)
+    sec_match = re.search(r"\b([0-9]+(?:\.[0-9]+)+|[a-f]\.[0-9]+)\b", q_norm)
+    wanted_sec = sec_match.group(1) if sec_match else ""
+
+    k1, b = 1.5, 0.75
+    avgdl = index["avgdl"]
+    docs = index["docs"]
+    scores = {}
+
+    for term in terms:
+        plist = index["postings"].get(term)
+        if not plist:
+            continue
+        idf = index["idf"][term]
+        for doc_id, tf_t, tf_g, tf_b in plist:
+            dl = docs[doc_id]["dl"]
+            tf_eff = (tf_t * 6.0) + (tf_g * 2.5) + tf_b
+            bm25 = idf * (tf_eff * (k1 + 1.0)) / (tf_eff + k1 * (1.0 - b + b * (dl / avgdl)))
+            scores[doc_id] = scores.get(doc_id, 0.0) + bm25
+
+    ranked = []
+    for doc_id, sc in scores.items():
+        d = docs[doc_id]
+        if wanted_sec and d["section"].lower() == wanted_sec:
+            sc += 50.0
+        if d["tipo"] == "apendice":
+            sc *= 0.65
+        elif d["tipo"] == "sistema":
+            if any(w in q_norm for w in ("sos", "mykos", "llama", "llm", "centinela", "cortex", "entorno", "capa")):
+                sc *= 1.5
+            else:
+                sc *= 0.35
+        ranked.append((sc, d))
+
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    return ranked[:top_k]
+
+
+def extract_excerpt(body, query_tokens, max_chars=3600):
+    if len(body) <= max_chars:
+        return body
+    # Dividir preservando bloques ```sh ... ``` íntegros
+    blocks = re.findall(r"```sh\n.*?```|[^\n]+(?:\n(?!```sh)[^\n]+)*", body, flags=re.S)
+    qset = set(query_tokens)
+    scored = []
+    for idx, blk in enumerate(blocks):
+        btoks = set(tokenize(blk))
+        hits = len(qset & btoks)
+        is_code = blk.startswith("```sh")
+        bonus = 2 if (is_code and hits > 0) else 0
+        scored.append((idx, hits + bonus, blk))
+
+    # Incluir siempre el título (bloque 0) y los bloques mejor puntuados en orden original
+    selected = {0}
+    used = len(blocks[0]) if blocks else 0
+    for idx, sc, blk in sorted(scored[1:], key=lambda x: x[1], reverse=True):
+        if used + len(blk) + 2 > max_chars:
+            continue
+        selected.add(idx)
+        used += len(blk) + 2
+        # Si el siguiente bloque es código asociado a este párrafo, intentar incluirlo
+        if idx + 1 < len(blocks) and blocks[idx + 1].startswith("```sh") and (idx + 1) not in selected:
+            if used + len(blocks[idx + 1]) + 2 <= max_chars:
+                selected.add(idx + 1)
+                used += len(blocks[idx + 1]) + 2
+
+    return "\n\n".join(blocks[i] for i in sorted(selected))
+
+
+def extract_code_blocks(text):
+    return re.findall(r"```sh\n(.*?)```", text, flags=re.S)
+
+
+def call_llm(messages, max_tokens=700, temperature=0.0):
+    payload = {
+        "model": LLM_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        LLM_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"].strip()
+    except urllib.error.URLError as e:
+        sys.stderr.write(f"Error conectando con sos-llm ({LLM_URL}): {e}\n")
+        sys.exit(1)
+
+
+def check_guardrail(answer, cortex_context):
+    ans_low = answer.lower()
+    ctx_low = cortex_context.lower()
+    bad = []
+    for term in FORBIDDEN_TERMS:
+        if term in ans_low and term not in ctx_low:
+            bad.append(term.strip())
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description="MyKOS SOS — Centinela local con Cortex LFS 12.4")
+    ap.add_argument("prompt", nargs="*", help="Pregunta o instrucción")
+    ap.add_argument("--lfs", "--cortex", dest="use_cortex", action="store_true", help="Consultar el Cortex LFS 12.4")
+    ap.add_argument("--raw", action="store_true", help="Mostrar la ficha literal del Cortex sin pasar por el LLM")
+    ap.add_argument("--search", action="store_true", help="Listar las 5 fichas más relevantes del Cortex")
+    ap.add_argument("--max-tokens", type=int, default=700, help="Límite de tokens de salida")
+    args = ap.parse_args()
+
+    stdin_data = ""
+    if not sys.stdin.isatty():
+        stdin_data = sys.stdin.read().strip()
+
+    query = " ".join(args.prompt).strip()
+    if not query and not stdin_data:
+        ap.print_help()
+        sys.exit(0)
+
+    if args.search:
+        hits = search_cortex(query, top_k=5)
+        if not hits:
+            print("Sin resultados en el Cortex.")
+            return
+        for i, (sc, d) in enumerate(hits, 1):
+            print(f"{i}. [{d['tipo']}] {d['title']} ({d['path']}) | score={sc:.2f} | bloques={d['n_codes']}")
+        return
+
+    if args.raw:
+        hits = search_cortex(query, top_k=1)
+        if not hits:
+            print("Sin resultados en el Cortex.")
+            return
+        sc, d = hits[0]
+        print(f"=== CORTEX: {d['title']} ({d['path']}) [score={sc:.2f}] ===\n")
+        print(read_note_body(d["path"]))
+        return
+
+    if args.use_cortex:
+        hits = search_cortex(query, top_k=2)
+        if not hits:
+            print("No se encontró documentación relevante en el Cortex.")
+            return
+        q_tokens = expand_query_tokens(query)
+        primary_doc = hits[0][1]
+        primary_body = read_note_body(primary_doc["path"])
+        primary_excerpt = extract_excerpt(primary_body, q_tokens, max_chars=3400)
+
+        ctx_parts = [f"[FUENTE PRINCIPAL: {primary_doc['title']} ({primary_doc['path']})]\n{primary_excerpt}"]
+        # Añadir segunda fuente solo si aporta y cabe sin saturar al modelo
+        if len(hits) > 1 and len(primary_excerpt) < 2200:
+            sec_doc = hits[1][1]
+            sec_excerpt = extract_excerpt(read_note_body(sec_doc["path"]), q_tokens, max_chars=1400)
+            ctx_parts.append(f"[FUENTE SECUNDARIA: {sec_doc['title']} ({sec_doc['path']})]\n{sec_excerpt}")
+
+        cortex_ctx = "\n\n---\n\n".join(ctx_parts)
+        sys_prompt = (
+            "Eres SOS, el Centinela técnico de MyKOS SOS (Linux From Scratch 12.4 con SysVinit, SIN systemd). "
+            "Responde en español de forma breve, directa y 100% fiel a la documentación del Cortex proporcionada. "
+            "REGLAS ESTRICTAS:\n"
+            "1. Copia literalmente las rutas, variables y comandos de la fuente del Cortex (por ejemplo SERVICE=ipv4-static, PREFIX, /etc/sysconfig/ifconfig.eth0).\n"
+            "2. PROHIBIDO inventar o usar systemd, systemctl, BOOTPROTO, IPADDR, NETMASK, nmcli, netplan, apt, yum o dnf.\n"
+            "3. Si un dato no está en la ficha del Cortex, dilo claramente en vez de inventarlo."
+        )
+        user_msg = f"DOCUMENTACIÓN DEL CORTEX:\n{cortex_ctx}\n\nPREGUNTA DEL USUARIO:\n{query}"
+        if stdin_data:
+            user_msg += f"\n\nENTRADA STDIN:\n{stdin_data[:3000]}"
+
+        answer = call_llm(
+            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+            max_tokens=args.max_tokens,
+            temperature=0.0,
+        )
+
+        print(f"[Cortex: {primary_doc['title']}]\n")
+        print(answer)
+
+        bad = check_guardrail(answer, cortex_ctx)
+        if bad:
+            print("\n" + "=" * 60)
+            print(f"[⚠️ GUARDRAIL SYSVINIT] El modelo introdujo términos ajenos a LFS: {', '.join(bad)}")
+            print("Comandos literales de la ficha del Cortex:")
+            for cb in extract_code_blocks(primary_body):
+                print("\n```sh\n" + cb.strip() + "\n```")
+            print("=" * 60)
+        return
+
+    # Modo general (consultas directas o análisis de stdin)
+    sys_note = ""
+    entorno_path = os.path.join(CORTEX_DIR, "sistema", "01-entorno-sos.md")
+    if os.path.exists(entorno_path):
+        sys_note = read_note_body("sistema/01-entorno-sos.md")
+    sys_prompt = (
+        "Eres SOS, el Centinela local de MyKOS SOS (LFS 12.4 SysVinit, SIN systemd). "
+        "Responde en español, breve y práctico. Nunca sugieras systemctl, apt, yum ni dnf.\n\n"
+        f"{sys_note}"
+    )
+    user_msg = query if query else "Analiza esta salida y resume el estado o posibles problemas:"
+    if stdin_data:
+        user_msg += f"\n\n--- SALIDA ---\n{stdin_data[:4000]}"
+
+    answer = call_llm(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        max_tokens=args.max_tokens,
+        temperature=0.1,
+    )
+    print(answer)
+
+
+if __name__ == "__main__":
+    main()
