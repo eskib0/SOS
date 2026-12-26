@@ -920,15 +920,19 @@ class AppMenuWindow(Gtk.Window):
             self.recent_ids = recent[:6]
             save_config_updates({"recent_apps": self.recent_ids})
         cmd_str = app["exec"]
-        if app.get("terminal"):
-            for term in ("xfce4-terminal", "xterm", "lxterminal"):
-                if shutil.which(term):
-                    cmd_str = f"{term} -e {shlex.quote(cmd_str)}"
-                    break
         try:
+            argv = shlex.split(cmd_str)
+            if not argv:
+                self._close()
+                return
+            if app.get("terminal"):
+                for term in ("xfce4-terminal", "xterm", "lxterminal"):
+                    if shutil.which(term):
+                        argv = [term, "-e", *argv] if term != "xfce4-terminal" else [term, "-x", *argv]
+                        break
             subprocess.Popen(
-                cmd_str,
-                shell=True,
+                argv,
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -948,11 +952,10 @@ class AppMenuWindow(Gtk.Window):
         self._close()
 
     def _launch_terminal(self):
-        for term in ("xfce4-terminal", "exo-open --launch TerminalEmulator", "xterm"):
-            bin_name = term.split()[0]
-            if shutil.which(bin_name):
+        for argv in (["xfce4-terminal"], ["exo-open", "--launch", "TerminalEmulator"], ["xterm"]):
+            if shutil.which(argv[0]):
                 try:
-                    subprocess.Popen(term, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    subprocess.Popen(argv, shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                     break
                 except Exception:
                     continue

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================================
-# SOS Kernel Universal Rebuild (Linux 6.16.1 + sos-universal.fragment)
-# Uso: sudo bash /home/ruben/MyKOS-lfs/rebuild-kernel-universal.sh
+# SOS Kernel Universal Rebuild (Linux 6.16.1 + sos-universal.fragment.txt)
+# Uso: sudo bash kernel/rebuild-kernel-universal.sh
 # ============================================================================
 set -euo pipefail
 
@@ -11,11 +11,18 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-IMG="/home/ruben/MyKOS-lfs/lfs-disk.img"
-KERNEL_OUT="/home/ruben/MyKOS-lfs/vmlinuz-sos"
-FRAGMENT="/home/ruben/.mykos/cortex/workspace/sos-universal.fragment.txt"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CALLER_USER="${SUDO_USER:-${USER:-root}}"
+CALLER_HOME="$(getent passwd "$CALLER_USER" 2>/dev/null | cut -d: -f6)"
+[ -z "$CALLER_HOME" ] && CALLER_HOME="$HOME"
+SOS_LFS_DIR="${SOS_LFS_DIR:-$CALLER_HOME/MyKOS-lfs}"
+
+IMG="${SOS_DISK_IMG:-$SOS_LFS_DIR/lfs-disk.img}"
+KERNEL_OUT="${SOS_KERNEL_IMG:-$SOS_LFS_DIR/vmlinuz-sos}"
+FRAGMENT="$SCRIPT_DIR/sos-universal.fragment.txt"
 LFS="/mnt/lfs"
-LOG="/home/ruben/MyKOS-lfs/logs/kernel-universal-$(date +%Y%m%d-%H%M%S).log"
+LOG="$SOS_LFS_DIR/logs/kernel-universal-$(date +%Y%m%d-%H%M%S).log"
 
 mkdir -p "$(dirname "$LOG")"
 
@@ -96,7 +103,7 @@ cp -v .config /boot/config-6.16.1
 
 echo "=== [5/5] Actualizando $KERNEL_OUT en el host ==="
 cp -v "$LFS/boot/vmlinuz-6.16.1-lfs-12.4" "$KERNEL_OUT"
-chown ruben:ruben "$KERNEL_OUT" "$LOG" 2>/dev/null || true
+chown "${CALLER_USER}:${CALLER_USER}" "$KERNEL_OUT" "$LOG" 2>/dev/null || true
 
 echo ""
 echo "✅ Kernel SOS universal compilado e instalado correctamente."
@@ -105,4 +112,4 @@ echo "   Módulos:      /lib/modules/6.16.1 (dentro de lfs-disk.img)"
 echo "   Log completo: $LOG"
 echo ""
 echo "Siguiente paso (si quieres regenerar la ISO):"
-echo "   sudo bash /home/ruben/.mykos/cortex/workspace/sos-iso/build-iso.sh"
+echo "   sudo bash $REPO_ROOT/sos-iso/build-iso.sh"

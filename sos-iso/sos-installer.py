@@ -431,6 +431,24 @@ def _copy_rootfs_fast(mnt: Path, status, log, progress):
         raise RuntimeError(f"Error copiando sistema (rc={proc.returncode}): {out}")
 
 
+RESERVED_USERS = {"root", "nobody", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "messagebus", "sshd", "dnsmasq"}
+
+
+def validate_install_params(disk: str, user: str, passwd: str, host: str):
+    """Valida todos los parámetros de instalación tanto en GUI como dentro del worker privilegiado root."""
+    if not disk or not re.match(r"^/dev/[a-zA-Z0-9/_-]+$", disk):
+        raise ValueError("Ruta de disco inválida.")
+    disk_name = Path(disk).name
+    if disk_name in _collect_live_excluded_disks():
+        raise ValueError(f"El disco {disk} contiene el medio Live activo y no puede formatearse.")
+    if not user or not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", user) or user in RESERVED_USERS:
+        raise ValueError("Nombre de usuario inválido (usa minúsculas, números o guiones, distinto de root/sistema).")
+    if not passwd or "\n" in passwd or "\r" in passwd or "\x00" in passwd:
+        raise ValueError("Contraseña inválida (no puede estar vacía ni contener saltos de línea).")
+    if not host or not re.match(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", host):
+        raise ValueError("Nombre de equipo (hostname) inválido: usa solo letras, números y guiones (1-63 caracteres).")
+
+
 def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_status, emit_log, emit_progress=None):
     """Ejecuta la instalación completa como root."""
     mnt = Path("/mnt/sos-target")
@@ -448,6 +466,7 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
             emit_progress(max(0.0, min(1.0, float(frac))), text)
 
     try:
+        validate_install_params(disk, user, passwd, host)
         for lp in LOG_PATHS:
             try:
                 lp.unlink(missing_ok=True)
@@ -614,23 +633,50 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
         if not is_efi or not has_efibootmgr:
             efi_flags += " --no-nvram"
 
-        chroot_script = f"""
+        chroot_user_script = f"""
 set -e
-if [ {shlex.quote(user)} != "sos" ]; then
-    userdel -r sos 2>/dev/null || true
-    groupdel sos 2>/dev/null || true
-else
-    userdel -r sos 2>/dev/null || true
-    groupdel sos 2>/dev/null || true
-fi
+userdel -r sos 2>/dev/null || true
+groupdel sos 2>/dev/null || true
 if id {shlex.quote(user)} >/dev/null 2>&1; then
     usermod -s /bin/bash -aG audio,video,input,wheel,netdev {shlex.quote(user)}
-    cp -rn /etc/skel/. "/home/{user}/" 2>/dev/null || true
-    chown -R {shlex.quote(user)}:{shlex.quote(user)} "/home/{user}" 2>/dev/null || true
+    cp -rn /etc/skel/. "/home/"{shlex.quote(user)}"/" 2>/dev/null || true
+    chown -R {shlex.quote(user)}:{shlex.quote(user)} "/home/"{shlex.quote(user)} 2>/dev/null || true
 else
     useradd -m -s /bin/bash -G audio,video,input,wheel,netdev {shlex.quote(user)}
 fi
-echo {shlex.quote(f"{user}:{passwd}")} | chpasswd
+"""
+        ok, out = run_cmd(["chroot", str(mnt), "/bin/bash", "-c", chroot_user_script], timeout=120)
+        if out:
+            log(out)
+        if not ok:
+            raise RuntimeError(f"Fallo al crear el usuario en chroot:\n{out}")
+
+        # Establecer contraseña con hash SHA-512 vía openssl/libcrypt por stdin (soporta ':' en la contraseña sin romper chpasswd)
+        ok_pw, out_pw = run_cmd(
+            [
+                "chroot", str(mnt), "/usr/bin/python3", "-c",
+                "import ctypes, sys; "
+                "u = sys.argv[1]; pw = sys.stdin.readline().rstrip('\\r\\n'); "
+                "lib = ctypes.CDLL('libcrypt.so.2'); "
+                "lib.crypt_gensalt.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_int]; "
+                "lib.crypt_gensalt.restype = ctypes.c_char_p; "
+                "lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]; "
+                "lib.crypt.restype = ctypes.c_char_p; "
+                "salt = lib.crypt_gensalt(b'$6$', 0, None, 0); "
+                "h = lib.crypt(pw.encode('utf-8'), salt).decode('utf-8'); "
+                "lines = open('/etc/shadow', encoding='utf-8').read().splitlines(); "
+                "out = [(f'{u}:{h}:' + ':'.join(l.split(':')[2:])) if l.startswith(u + ':') else l for l in lines]; "
+                "open('/etc/shadow', 'w', encoding='utf-8').write('\\n'.join(out) + '\\n')",
+                user,
+            ],
+            timeout=30,
+            stdin_data=passwd + "\n",
+        )
+        if not ok_pw:
+            raise RuntimeError(f"Fallo al configurar contraseña del usuario: {out_pw}")
+
+        chroot_grub_script = f"""
+set -e
 if command -v grub-install >/dev/null 2>&1; then
     grub-install --target=i386-pc {shlex.quote(disk)} || true
     if [ -d /usr/lib/grub/x86_64-efi ]; then
@@ -639,11 +685,11 @@ if command -v grub-install >/dev/null 2>&1; then
     fi
 fi
 """
-        ok, out = run_cmd(f"chroot {mnt} /bin/bash -c {shlex.quote(chroot_script)}", timeout=240)
+        ok, out = run_cmd(["chroot", str(mnt), "/bin/bash", "-c", chroot_grub_script], timeout=240)
         if out:
             log(out)
         if not ok:
-            raise RuntimeError(f"Fallo al configurar usuario o GRUB en chroot:\n{out}")
+            raise RuntimeError(f"Fallo al configurar GRUB en chroot:\n{out}")
 
         # Garantizar cargador UEFI universal BOOTX64.EFI (idéntico al motor GRUB de la ISO Live)
         standalone_efi = mnt / "usr" / "share" / "sos" / "BOOTX64.EFI"
@@ -978,14 +1024,10 @@ def run_gui():
             passwd = self.ent_pass.get_text()
             host = self.ent_host.get_text().strip() or "sos"
 
-            if not disk:
-                self.set_status("Selecciona un disco válido.")
-                return
-            if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", user) or user in ("root", "nobody", "daemon", "bin", "sys"):
-                self.set_status("Nombre de usuario inválido (usa minúsculas y números, distinto de root).")
-                return
-            if not passwd:
-                self.set_status("Introduce una contraseña para el usuario.")
+            try:
+                validate_install_params(disk, user, passwd, host)
+            except ValueError as verr:
+                self.set_status(str(verr))
                 return
 
             Gtk = self.Gtk

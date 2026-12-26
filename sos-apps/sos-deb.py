@@ -69,12 +69,58 @@ treeview.view:selected { background-color: #15a6f0; color: #ffffff; }
 """
 
 
+def _audit_deb_tar(tar_file: Path):
+    """Audita el contenido del tar de un .deb antes de extraerlo: bloquea '..', dispositivos, FIFOs, setuid/setgid y symlinks que escapen."""
+    nm = tar_file.name.lower()
+    list_cmd = ["tar", "-tvf", str(tar_file)]
+    if nm.endswith(".zst"):
+        list_cmd = ["tar", "--zstd", "-tvf", str(tar_file)]
+    p = subprocess.run(list_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+
+    seen_symlinks = set()
+    for ln in p.stdout.splitlines():
+        parts = ln.split(None, 5)
+        if len(parts) < 6:
+            continue
+        perms, raw_entry = parts[0], parts[5]
+        if perms[0] in ("b", "c", "p"):
+            raise RuntimeError(f"Dispositivo especial o FIFO no permitido en paquete .deb: {raw_entry}")
+        if "s" in perms.lower():
+            raise RuntimeError(f"Binario setuid/setgid bloqueado por seguridad en paquete .deb: {raw_entry}")
+
+        link_to = None
+        if perms[0] == "l" and " -> " in raw_entry:
+            entry_name, link_to = raw_entry.split(" -> ", 1)
+        elif perms[0] == "h" and " link to " in raw_entry:
+            entry_name, link_to = raw_entry.split(" link to ", 1)
+        else:
+            entry_name = raw_entry
+
+        clean = entry_name.lstrip("./")
+        if entry_name.startswith("/") or ".." in Path(entry_name).parts:
+            raise RuntimeError(f"Ruta fuera de raíz bloqueada en .deb: {entry_name}")
+
+        # Bloquear escritura a través de un directorio padre que el propio .deb haya declarado como symlink
+        cur = ""
+        for comp in Path(clean).parts[:-1]:
+            cur = f"{cur}/{comp}" if cur else comp
+            if cur in seen_symlinks:
+                raise RuntimeError(f"Ruta a través de directorio symlink bloqueada en .deb: {entry_name}")
+
+        if perms[0] == "l" and clean:
+            seen_symlinks.add(clean.rstrip("/"))
+        if link_to is not None and ".." in Path(link_to).parts:
+            resolved = os.path.normpath(os.path.join("/DEBROOT", os.path.dirname(clean), link_to))
+            if not (resolved == "/DEBROOT" or resolved.startswith("/DEBROOT/")):
+                raise RuntimeError(f"Enlace escapando de la raíz del .deb bloqueado: {entry_name} -> {link_to}")
+
+
 def _extract_tar_member(tar_file: Path, dst_dir: Path):
+    _audit_deb_tar(tar_file)
     dst_dir.mkdir(parents=True, exist_ok=True)
     nm = tar_file.name.lower()
-    cmd = ["tar", "-xf", str(tar_file), "-C", str(dst_dir)]
-    if nm.endswith(".zst"):
-        cmd = ["tar", "--zstd", "-xf", str(tar_file), "-C", str(dst_dir)]
+    base_flags = ["--no-same-owner", "--no-same-permissions", "-xf", str(tar_file), "-C", str(dst_dir)]
+    cmd = ["tar", "--zstd", *base_flags] if nm.endswith(".zst") else ["tar", *base_flags]
     subprocess.run(cmd, check=True)
 
 

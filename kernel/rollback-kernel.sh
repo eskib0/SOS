@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================================
-# Rollback completo al kernel SOS anterior (2026-12-13 antes del fragmento)
-# Uso: sudo bash /home/ruben/MyKOS-lfs/rollback-kernel.sh
+# Rollback completo al kernel SOS anterior
+# Uso: sudo bash kernel/rollback-kernel.sh [ruta-backup-vmlinuz]
 # ============================================================================
 set -euo pipefail
 
@@ -10,9 +10,16 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-IMG="/home/ruben/MyKOS-lfs/lfs-disk.img"
-KERNEL_BAK="/home/ruben/MyKOS-lfs/vmlinuz-sos.bak-20261213-231546"
-KERNEL_OUT="/home/ruben/MyKOS-lfs/vmlinuz-sos"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CALLER_USER="${SUDO_USER:-${USER:-root}}"
+CALLER_HOME="$(getent passwd "$CALLER_USER" 2>/dev/null | cut -d: -f6)"
+[ -z "$CALLER_HOME" ] && CALLER_HOME="$HOME"
+SOS_LFS_DIR="${SOS_LFS_DIR:-$CALLER_HOME/MyKOS-lfs}"
+
+IMG="${SOS_DISK_IMG:-$SOS_LFS_DIR/lfs-disk.img}"
+KERNEL_BAK="${1:-$SOS_LFS_DIR/vmlinuz-sos.bak}"
+KERNEL_OUT="${SOS_KERNEL_IMG:-$SOS_LFS_DIR/vmlinuz-sos}"
 LFS="/mnt/lfs"
 
 [ -f "$KERNEL_BAK" ] || { echo "ERROR: No existe backup $KERNEL_BAK"; exit 1; }
@@ -34,7 +41,7 @@ trap cleanup EXIT
 
 echo "=== [1/3] Restaurando vmlinuz-sos en el host ==="
 cp -av "$KERNEL_BAK" "$KERNEL_OUT"
-chown ruben:ruben "$KERNEL_OUT" 2>/dev/null || true
+chown "${CALLER_USER}:${CALLER_USER}" "$KERNEL_OUT" 2>/dev/null || true
 
 echo "=== [2/3] Montando lfs-disk.img y restaurando .config + /lib/modules/6.16.1 ==="
 mkdir -p "$LFS"
@@ -65,7 +72,7 @@ cp -v .config /boot/config-6.16.1
 
 echo "=== [3/3] Sincronizando bzImage recompilado ==="
 cp -v "$LFS/boot/vmlinuz-6.16.1-lfs-12.4" "$KERNEL_OUT"
-chown ruben:ruben "$KERNEL_OUT" 2>/dev/null || true
+chown "${CALLER_USER}:${CALLER_USER}" "$KERNEL_OUT" 2>/dev/null || true
 
-echo "✅ Rollback completado. Ya puedes regenerar la ISO original con:"
-echo "   sudo bash /home/ruben/.mykos/cortex/workspace/sos-iso/build-iso.sh"
+echo "✅ Rollback completado. Ya puedes regenerar la ISO con:"
+echo "   sudo bash $REPO_ROOT/sos-iso/build-iso.sh"

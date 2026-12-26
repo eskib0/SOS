@@ -1,15 +1,16 @@
 #!/bin/sh
 # ============================================================================
-# MyKOS SOS — Bootstrap inicial de sos-update (para equipos ya instalados)
-# Instala sos-update descargando la última Release oficial de eskib0/SOS
-# y verificando SHA-256 antes de desempaquetar nada.
-# Uso en un MyKOS SOS instalado:
-#   curl -fsSL https://github.com/eskib0/SOS/releases/latest/download/bootstrap-sos-update.sh | sudo sh
+# MyKOS SOS — Bootstrap Verificado de sos-update (para equipos SOS 13.0)
+# Verifica firma criptográfica Ed25519 + hash SHA-256 antes de instalar.
+# Uso recomendado (sin pipe ciego):
+#   curl -fsSLO https://github.com/eskib0/SOS/releases/latest/download/bootstrap-sos-update.sh
+#   less bootstrap-sos-update.sh
+#   sudo sh bootstrap-sos-update.sh
 # ============================================================================
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "[ERROR] Ejecuta este comando con sudo: curl -fsSL ... | sudo sh" >&2
+    echo "[ERROR] Ejecuta este script con privilegios de administrador: sudo sh bootstrap-sos-update.sh" >&2
     exit 1
 fi
 
@@ -17,6 +18,12 @@ REPO="eskib0/SOS"
 TMP_DIR="$(mktemp -d /tmp/sos-bootstrap.XXXXXX)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
+
+cat > "$TMP_DIR/sos-release.pub" << 'EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAJIfFiKDYc/CtGYlRqFQ1RmnO/jEYEOpvOiiaQzAFCSc=
+-----END PUBLIC KEY-----
+EOF
 
 echo "==> Consultando última versión oficial en https://github.com/$REPO ..."
 TAG="$(python3 -c "
@@ -29,10 +36,12 @@ VER="${TAG#v}"
 PKG="sos-update-${VER}.tar.xz"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 
-echo "==> Descargando $PKG y firmas SHA256SUMS ($TAG)..."
-python3 - "$BASE_URL/SHA256SUMS" "$TMP_DIR/SHA256SUMS" "$BASE_URL/$PKG" "$TMP_DIR/$PKG" << 'PY'
+echo "==> Descargando $PKG, SHA256SUMS y firma Ed25519 ($TAG)..."
+python3 - "$BASE_URL/SHA256SUMS" "$TMP_DIR/SHA256SUMS" \
+          "$BASE_URL/SHA256SUMS.sig" "$TMP_DIR/SHA256SUMS.sig" \
+          "$BASE_URL/$PKG" "$TMP_DIR/$PKG" << 'PY'
 import sys, urllib.request
-for i in (1, 3):
+for i in (1, 3, 5):
     url, dst = sys.argv[i], sys.argv[i + 1]
     req = urllib.request.Request(url, headers={"User-Agent": "MyKOS-SOS-Bootstrap"})
     with urllib.request.urlopen(req, timeout=180) as r, open(dst, "wb") as f:
@@ -43,12 +52,16 @@ for i in (1, 3):
             f.write(c)
 PY
 
-echo "==> Verificando hash criptográfico SHA-256..."
+echo "==> Verificando firma de autor Ed25519 sobre SHA256SUMS..."
+openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/sos-release.pub" \
+    -rawin -in "$TMP_DIR/SHA256SUMS" -sigfile "$TMP_DIR/SHA256SUMS.sig"
+
+echo "==> Verificando hash criptográfico SHA-256 de $PKG..."
 (cd "$TMP_DIR" && grep " $PKG\$" SHA256SUMS | sha256sum -c -)
 
-echo "==> Instalando MyKOS SOS $TAG y activando sos-update..."
+echo "==> Desempaquetando de forma segura e instalando MyKOS SOS $TAG..."
 mkdir -p "$TMP_DIR/stage"
-tar -xJf "$TMP_DIR/$PKG" -C "$TMP_DIR/stage"
+tar --no-same-owner --no-same-permissions -xJf "$TMP_DIR/$PKG" -C "$TMP_DIR/stage"
 cp -af "$TMP_DIR/stage/rootfs/." /
 [ -f "$TMP_DIR/stage/post-install.sh" ] && /bin/sh "$TMP_DIR/stage/post-install.sh"
 
@@ -63,7 +76,7 @@ EOF
 
 sync
 echo "================================================================"
-echo "[OK] MyKOS SOS actualizado a v${VER} y cliente sos-update activo."
+echo "[OK] MyKOS SOS actualizado a v${VER} con firma Ed25519 verificada."
 echo "     Ya puedes abrir 'Actualizaciones SOS' desde el menú o lanzar:"
 echo "       sos-update"
 echo "       sudo sos-update check"

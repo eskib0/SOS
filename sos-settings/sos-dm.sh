@@ -17,7 +17,11 @@ DM_AUTH="/run/sos-dm.Xauthority"
 exec >> "$LOG" 2>&1
 
 mkdir -p -m 1777 /tmp/.ICE-unix /tmp/.X11-unix /tmp 2>/dev/null || true
-chmod 666 /dev/dri/* /dev/fb* 2>/dev/null || true
+# Asegurar permisos restringidos al grupo video (0660) en lugar de 0666 abierto a terceros
+if getent group video >/dev/null 2>&1; then
+    chgrp video /dev/dri/card* /dev/dri/renderD* /dev/fb* 2>/dev/null || true
+    chmod 660 /dev/dri/card* /dev/dri/renderD* /dev/fb* 2>/dev/null || true
+fi
 
 # Asegurar que udev haya terminado de registrar ratón/teclado USB antes de levantar Xorg
 if command -v udevadm >/dev/null 2>&1; then
@@ -104,10 +108,22 @@ while true; do
     fi
 
     rm -f "$DM_AUTH" "$RESULT_FILE" /tmp/.X0-lock 2>/dev/null || true
-    COOKIE="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-    [ -z "$COOKIE" ] && COOKIE="a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    COOKIE=""
+    if command -v openssl >/dev/null 2>&1; then
+        COOKIE="$(openssl rand -hex 16 2>/dev/null || true)"
+    fi
+    if [ -z "$COOKIE" ] && [ -r /dev/urandom ]; then
+        COOKIE="$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    fi
+    if [ "${#COOKIE}" -lt 32 ]; then
+        echo "[sos-dm] ERROR CRÍTICO: /dev/urandom no produjo entropía válida para Xauthority; abortando a consola..."
+        exec /sbin/agetty --noclear tty1 9600
+    fi
+    touch "$DM_AUTH"
+    chown root:root "$DM_AUTH"
+    chmod 600 "$DM_AUTH"
     xauth -f "$DM_AUTH" add :0 . "$COOKIE" 2>/dev/null || true
-    chmod 644 "$DM_AUTH" 2>/dev/null || true
+    chmod 600 "$DM_AUTH"
     export XAUTHORITY="$DM_AUTH"
 
     echo "[sos-dm] Iniciando servidor Xorg ($XORG_BIN) y pantalla sos-login ($(date))..."

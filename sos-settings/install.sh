@@ -10,8 +10,11 @@ fi
 
 install -m 755 "$SCRIPT_DIR/sos-settings.py" /usr/local/bin/sos-settings
 install -m 755 "$SCRIPT_DIR/sos-power-menu.py" /usr/local/bin/sos-power-menu
+install -m 755 "$SCRIPT_DIR/sos-power-helper.py" /usr/local/bin/sos-power-helper
 install -m 755 "$SCRIPT_DIR/sos-calendar-panel.py" /usr/local/bin/sos-calendar-panel
 install -m 755 "$SCRIPT_DIR/sos-app-menu.py" /usr/local/bin/sos-app-menu
+install -m 755 "$SCRIPT_DIR/sos-login.py" /usr/local/bin/sos-login
+install -m 755 "$SCRIPT_DIR/sos-dm.sh" /usr/local/bin/sos-dm
 
 mkdir -p /usr/share/applications
 cat > /usr/share/applications/sos-settings.desktop << 'EOF'

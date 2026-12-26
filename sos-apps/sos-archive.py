@@ -96,6 +96,38 @@ def inspect_archive(path: Path) -> list[tuple[str, int, str]]:
     return entries
 
 
+def _verify_zst_tar_listing(path: Path):
+    """Inspecciona un archivo .tar.zst antes de extraer para bloquear rutas absolutas, '..', dispositivos o symlinks externos."""
+    p = subprocess.run(
+        ["tar", "--zstd", "-tvf", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    for ln in p.stdout.splitlines():
+        parts = ln.split(None, 5)
+        if len(parts) < 6:
+            continue
+        perms, entry = parts[0], parts[5]
+        if perms[0] in ("b", "c", "p"):
+            raise RuntimeError(f"Dispositivo especial o FIFO bloqueado: {entry}")
+        link_target = None
+        if " -> " in entry and perms[0] == "l":
+            name, link_target = entry.split(" -> ", 1)
+        elif " link to " in entry and perms[0] == "h":
+            name, link_target = entry.split(" link to ", 1)
+        else:
+            name = entry
+        if name.startswith("/") or ".." in Path(name).parts:
+            raise RuntimeError(f"Ruta insegura bloqueada: {name}")
+        if link_target is not None:
+            if link_target.startswith("/") or ".." in Path(link_target).parts:
+                resolved = os.path.normpath(os.path.join("/ROOT", os.path.dirname(name), link_target))
+                if not (resolved == "/ROOT" or resolved.startswith("/ROOT/")):
+                    raise RuntimeError(f"Enlace escapando del directorio destino bloqueado: {name} -> {link_target}")
+
+
 def extract_archive_safe(path: Path, dst_dir: Path):
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_real = os.path.realpath(dst_dir)
@@ -104,22 +136,55 @@ def extract_archive_safe(path: Path, dst_dir: Path):
     if name_l.endswith(".zip"):
         with zipfile.ZipFile(path, "r") as zf:
             for member in zf.infolist():
-                target = os.path.realpath(os.path.join(dst_real, member.filename))
+                if member.filename.startswith("/") or ".." in Path(member.filename).parts:
+                    raise RuntimeError(f"Ruta insegura bloqueada: {member.filename}")
+                # Bloquear symlinks en ZIP (modo Unix S_IFLNK = 0o120000 en external_attr >> 16)
+                unix_mode = (member.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    raise RuntimeError(f"Symlink dentro de ZIP bloqueado por seguridad: {member.filename}")
+                target = os.path.normpath(os.path.join(dst_real, member.filename))
                 if not (target == dst_real or target.startswith(dst_real + os.sep)):
                     raise RuntimeError(f"Ruta insegura bloqueada: {member.filename}")
             zf.extractall(dst_dir)
         return
 
     if name_l.endswith((".tar.zst", ".tzst")):
-        subprocess.run(["tar", "--zstd", "-xf", str(path), "-C", str(dst_dir)], check=True)
+        _verify_zst_tar_listing(path)
+        subprocess.run(
+            ["tar", "--zstd", "--no-same-owner", "--no-same-permissions", "-xf", str(path), "-C", str(dst_dir)],
+            check=True,
+        )
         return
 
     with tarfile.open(path, "r:*") as tf:
-        for m in tf.getmembers():
-            target = os.path.realpath(os.path.join(dst_real, m.name))
+        members = tf.getmembers()
+        for m in members:
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise RuntimeError(f"Ruta insegura bloqueada: {m.name}")
+            if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                raise RuntimeError(f"Dispositivo especial bloqueado: {m.name}")
+            target = os.path.normpath(os.path.join(dst_real, m.name))
             if not (target == dst_real or target.startswith(dst_real + os.sep)):
                 raise RuntimeError(f"Ruta insegura bloqueada: {m.name}")
-        tf.extractall(dst_dir)
+            if m.issym():
+                if m.linkname.startswith("/"):
+                    raise RuntimeError(f"Symlink absoluto bloqueado: {m.name} -> {m.linkname}")
+                resolved = os.path.normpath(os.path.join(os.path.dirname(target), m.linkname))
+                if not (resolved == dst_real or resolved.startswith(dst_real + os.sep)):
+                    raise RuntimeError(f"Symlink externo bloqueado: {m.name} -> {m.linkname}")
+            elif m.islnk():
+                ltarget = os.path.normpath(os.path.join(dst_real, m.linkname))
+                if not (ltarget == dst_real or ltarget.startswith(dst_real + os.sep)):
+                    raise RuntimeError(f"Hardlink externo bloqueado: {m.name} -> {m.linkname}")
+            if m.isfile():
+                m.mode &= 0o0777
+        for m in members:
+            cur = Path(dst_real)
+            for part in Path(m.name).parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RuntimeError(f"Extracción a través de directorio symlink bloqueada: {m.name}")
+            tf.extract(m, dst_dir, set_attrs=True)
 
 
 def create_archive(sources: list[Path], out_path: Path, fmt: str):

@@ -3,8 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-IMG="/home/ruben/MyKOS-lfs/lfs-disk.img"
-KERNEL="/home/ruben/MyKOS-lfs/vmlinuz-sos"
+CALLER_USER="${SUDO_USER:-${USER:-root}}"
+CALLER_HOME="$(getent passwd "$CALLER_USER" 2>/dev/null | cut -d: -f6)"
+[ -z "$CALLER_HOME" ] && CALLER_HOME="$HOME"
+SOS_LFS_DIR="${SOS_LFS_DIR:-$CALLER_HOME/MyKOS-lfs}"
+
+SOS_VERSION="$(python3 -c "import json; print(json.load(open('$REPO_ROOT/version.json'))['version'])" 2>/dev/null || echo "13.0.3")"
+IMG="${SOS_DISK_IMG:-$SOS_LFS_DIR/lfs-disk.img}"
+KERNEL="${SOS_KERNEL_IMG:-$SOS_LFS_DIR/vmlinuz-sos}"
 BOOT_PNG="$REPO_ROOT/sos-settings/assets/mykos-sos-boot.png"
 MNT="/mnt/lfs"
 WORK="/var/tmp/sos-iso"
@@ -68,17 +74,22 @@ echo "==> [3/6] Sanitizando datos personales y preparando /etc/skel + usuario li
 SKEL="$ROOTFS/etc/skel"
 mkdir -p "$SKEL/.config" "$SKEL/Desktop"
 
-if [ -d "$ROOTFS/home/ruben/.config" ]; then
-    for cfg in xfce4 gtk-3.0 mykos-sos mimeapps.list; do
-        if [ -e "$ROOTFS/home/ruben/.config/$cfg" ]; then
-            cp -a "$ROOTFS/home/ruben/.config/$cfg" "$SKEL/.config/"
+for builder_home in "$ROOTFS"/home/*; do
+    [ -d "$builder_home" ] || continue
+    [ "$(basename "$builder_home")" = "sos" ] && continue
+    if [ -d "$builder_home/.config" ]; then
+        for cfg in xfce4 gtk-3.0 mykos-sos mimeapps.list; do
+            if [ -e "$builder_home/.config/$cfg" ]; then
+                cp -a "$builder_home/.config/$cfg" "$SKEL/.config/"
+            fi
+        done
+    fi
+    for dotf in .xinitrc .bashrc .bash_profile; do
+        if [ -f "$builder_home/$dotf" ]; then
+            cp -a "$builder_home/$dotf" "$SKEL/"
         fi
     done
-fi
-for dotf in .xinitrc .bashrc .bash_profile; do
-    if [ -f "$ROOTFS/home/ruben/$dotf" ]; then
-        cp -a "$ROOTFS/home/ruben/$dotf" "$SKEL/"
-    fi
+    break
 done
 
 # Asegurar /etc/profile completo (PATH con /usr/local/bin y sbin, LANG y carga de /etc/profile.d/*.sh)
@@ -317,16 +328,17 @@ for rl in 0 1 6; do
     ln -sf ../init.d/sos-llm "$ROOTFS/etc/rc.d/rc${rl}.d/K05sos-llm"
 done
 
-# Copiar el modelo del Centinela a /opt/sos/models (fuente: ~/MyKOS-lfs/models, con verificación SHA-256)
-SOS_MODEL_NAME="qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
-SOS_MODEL_SRC="/home/ruben/MyKOS-lfs/models/$SOS_MODEL_NAME"
+# Copiar el modelo del Centinela a /opt/sos/models (fuente: $SOS_LFS_DIR/models, con verificación SHA-256)
+SOS_MODEL_NAME="${SOS_MODEL_NAME:-qwen2.5-coder-1.5b-instruct-q4_k_m.gguf}"
+SOS_MODEL_DIR="${SOS_MODEL_DIR:-$SOS_LFS_DIR/models}"
+SOS_MODEL_SRC="$SOS_MODEL_DIR/$SOS_MODEL_NAME"
 mkdir -p "$ROOTFS/opt/sos/models"
 if [ -f "$SOS_MODEL_SRC" ]; then
     if [ ! -f "$ROOTFS/opt/sos/models/$SOS_MODEL_NAME" ] || \
        ! cmp -s "$SOS_MODEL_SRC" "$ROOTFS/opt/sos/models/$SOS_MODEL_NAME"; then
         install -m 644 "$SOS_MODEL_SRC" "$ROOTFS/opt/sos/models/$SOS_MODEL_NAME"
     fi
-    (cd /home/ruben/MyKOS-lfs/models && sha256sum -c --ignore-missing SHA256SUMS) || { echo "ERROR: SHA-256 del modelo incorrecto"; exit 1; }
+    (cd "$SOS_MODEL_DIR" && sha256sum -c --ignore-missing SHA256SUMS) || { echo "ERROR: SHA-256 del modelo incorrecto"; exit 1; }
 else
     echo "ERROR: falta el modelo $SOS_MODEL_SRC; la ISO no tendría Centinela"
     exit 1
@@ -880,8 +892,8 @@ if [ -f "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" ]; then
     sed -i 's/name="use_compositing" type="bool" value="true"/name="use_compositing" type="bool" value="false"/' "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
 fi
 
-# Eliminar cualquier referencia literal a /home/ruben en /etc/skel
-find "$SKEL" -type f -exec sed -i 's|/home/ruben|$HOME|g' {} + 2>/dev/null || true
+# Eliminar cualquier referencia literal a directorios /home/<usuario> del constructor en /etc/skel
+find "$SKEL" -type f -exec sed -i -E 's|/home/[a-zA-Z0-9_-]+|\$HOME|g' {} + 2>/dev/null || true
 
 # Instalar colección oficial de fondos de pantalla MyKOS SOS en el sistema
 WALLPAPERS_SRC="$REPO_ROOT/sos-settings/assets/wallpapers"
@@ -1205,10 +1217,12 @@ if [ -f "$ROOTFS/etc/inittab" ]; then
     sed -i 's|^1:2345:respawn:.*|1:2345:respawn:/sbin/agetty --noclear --autologin sos tty1 9600|' "$ROOTFS/etc/inittab"
 fi
 
-# Borrar perfil personal de ruben y limpiar /root + redes guardadas
-rm -rf "$ROOTFS/home/ruben"
-sed -i '/^ruben:/d' "$ROOTFS/etc/passwd" "$ROOTFS/etc/shadow" "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" 2>/dev/null || true
-sed -i 's/,ruben//g; s/ruben,//g; s/:ruben$/:/g' "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" 2>/dev/null || true
+# Borrar cualquier cuenta humana de taller heredada (UID >= 1000 distinta de sos/nobody) y limpiar /root + redes guardadas
+for old_u in $(awk -F: '$3 >= 1000 && $1 != "sos" && $1 != "nobody" {print $1}' "$ROOTFS/etc/passwd" 2>/dev/null); do
+    rm -rf "$ROOTFS/home/$old_u"
+    sed -i "/^${old_u}:/d" "$ROOTFS/etc/passwd" "$ROOTFS/etc/shadow" "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" 2>/dev/null || true
+    sed -i "s/,${old_u}//g; s/${old_u},//g; s/:${old_u}\$/:/g" "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" 2>/dev/null || true
+done
 
 rm -rf "$ROOTFS/root/.bash_history" "$ROOTFS/root/.cache" "$ROOTFS/root/.mykos" \
        "$ROOTFS/root/.ssh" "$ROOTFS/root/.gnupg" "$ROOTFS/root/.gitconfig" \
@@ -1268,13 +1282,13 @@ tmpfs       /dev/shm       tmpfs    nosuid,nodev         0  0
 cgroup2     /sys/fs/cgroup cgroup2  nosuid,noexec,nodev  0  0
 EOF
 
-# Actualizar /etc/os-release con la identidad oficial MyKOS SOS 13.0
-cat > "$ROOTFS/etc/os-release" << 'EOF'
+# Actualizar /etc/os-release sincronizado con version.json ($SOS_VERSION)
+cat > "$ROOTFS/etc/os-release" << EOF
 NAME="MyKOS SOS"
-VERSION="13.0 (LFS 12.4)"
+VERSION="${SOS_VERSION} (LFS 12.4)"
 ID=sos
-VERSION_ID="13.0"
-PRETTY_NAME="MyKOS SOS 13.0 (LFS 12.4)"
+VERSION_ID="${SOS_VERSION}"
+PRETTY_NAME="MyKOS SOS ${SOS_VERSION} (LFS 12.4)"
 VERSION_CODENAME="soberano"
 EOF
 
@@ -1460,10 +1474,10 @@ menuentry "MyKOS SOS 13.0 — Modo KMS Nativo (Sin nomodeset)" {
 EOF
 
 grub-mkrescue -o "$OUT_ISO" -iso-level 3 "$ISO_DIR" -- -volid "MYKOS_SOS"
-if [ -d "/home/ruben/MyKOS-lfs" ]; then
-    cp -f "$OUT_ISO" "/home/ruben/MyKOS-lfs/SOS-12.4-amd64.iso"
-    chown ruben:ruben "/home/ruben/MyKOS-lfs/SOS-12.4-amd64.iso" 2>/dev/null || true
+if [ -d "$SOS_LFS_DIR" ]; then
+    cp -f "$OUT_ISO" "$SOS_LFS_DIR/SOS-12.4-amd64.iso"
+    chown "${CALLER_USER}:${CALLER_USER}" "$SOS_LFS_DIR/SOS-12.4-amd64.iso" 2>/dev/null || true
 fi
 echo "=================================================="
-echo "[OK] ISO híbrida generada en: $OUT_ISO (y sincronizada en /home/ruben/MyKOS-lfs/SOS-12.4-amd64.iso)"
+echo "[OK] ISO híbrida generada en: $OUT_ISO (y sincronizada en $SOS_LFS_DIR/SOS-12.4-amd64.iso)"
 ls -lh "$OUT_ISO"

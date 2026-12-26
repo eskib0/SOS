@@ -38,12 +38,12 @@ WALLPAPER_CANDIDATES = [
     "/usr/share/backgrounds/sos/sos-wallpaper.jpg",
     "/usr/share/backgrounds/sos/sos-wallpaper.png",
     "/usr/share/sos/mykos-sos-boot.png",
-    "/home/ruben/.mykos/cortex/workspace/sos-settings/assets/wallpapers/sos-wallpaper.jpg",
+    str(Path(__file__).resolve().parent / "assets" / "wallpapers" / "sos-wallpaper.jpg"),
 ]
 
 LOGO_CANDIDATES = [
     "/usr/share/pixmaps/mykos-sos.png",
-    "/home/ruben/.mykos/cortex/workspace/sos-settings/assets/mykos-sos.png",
+    str(Path(__file__).resolve().parent / "assets" / "mykos-sos.png"),
 ]
 
 DAYS_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
@@ -86,6 +86,13 @@ def list_human_users():
     return sorted(set(users))
 
 
+def _is_live_overlay() -> bool:
+    try:
+        return " / overlay " in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def verify_password(username: str, password: str, preview: bool = False) -> tuple[bool, str]:
     """Verifica la contraseña del usuario contra /etc/shadow usando libcrypt."""
     if preview:
@@ -93,13 +100,13 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
             return False, "Introduce una contraseña (modo vista previa)."
         return True, "Autenticación correcta (vista previa)."
 
-    if not username:
-        return False, "Selecciona o escribe un usuario."
+    if not username or not username.isascii():
+        return False, "Selecciona o escribe un usuario válido."
 
     try:
         pwd.getpwnam(username)
     except KeyError:
-        return False, "Usuario no encontrado."
+        return False, "Credenciales inválidas."
 
     shadow_path = Path("/etc/shadow")
     if not shadow_path.exists():
@@ -129,13 +136,19 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
             return False, "Permisos insuficientes para validar credenciales."
 
     if shadow_hash is None:
-        return False, "Cuenta no configurada en el sistema."
+        return False, "Credenciales inválidas."
 
     if shadow_hash in ("!", "*", "!!", "!*"):
         return False, "Esta cuenta está bloqueada."
 
+    # En sistema instalado en disco NUNCA permitir login/desbloqueo con hash vacío en /etc/shadow
     if shadow_hash == "":
-        return True, "Acceso permitido."
+        if username == "sos" and _is_live_overlay():
+            return True, "Acceso Live permitido."
+        return False, "Cuenta sin contraseña configurada (acceso denegado por seguridad)."
+
+    if not password:
+        return False, "Introduce tu contraseña."
 
     if _LIBCRYPT is None:
         return False, "No se pudo cargar libcrypt del sistema."
@@ -162,6 +175,9 @@ class SosLoginWindow(Gtk.Window):
         self.result_file = result_file
         self.preview = preview
         self.lock_mode = lock_mode
+        self._locked_owner = pwd.getpwuid(os.getuid()).pw_name if lock_mode else None
+        self._failed_attempts = 0
+        self._cooldown_until = 0.0
         self._unlocked = not lock_mode
         self.exit_code = EXIT_OK
         self._bg_pixbuf = None
@@ -450,13 +466,14 @@ class SosLoginWindow(Gtk.Window):
         lbl_u.get_style_context().add_class("field-label")
         card.pack_start(lbl_u, False, False, 0)
 
-        self.user_combo = Gtk.ComboBoxText.new_with_entry()
         if self.lock_mode:
-            cur_user = getpass.getuser()
+            cur_user = self._locked_owner or getpass.getuser()
+            self.user_combo = Gtk.ComboBoxText()
             self.user_combo.append_text(cur_user)
             self.user_combo.set_active(0)
             self.user_combo.set_sensitive(False)
         else:
+            self.user_combo = Gtk.ComboBoxText.new_with_entry()
             for u in list_human_users():
                 self.user_combo.append_text(u)
             self.user_combo.set_active(0)
@@ -558,30 +575,59 @@ class SosLoginWindow(Gtk.Window):
         return False
 
     def _on_submit(self, *_args):
-        username = (self.user_combo.get_active_text() or "").strip()
-        password = self.ent_pass.get_text()
-        ok, msg = verify_password(username, password, preview=self.preview)
-
+        now = time.monotonic()
         ctx = self.lbl_status.get_style_context()
         ctx.remove_class("status-err")
         ctx.remove_class("status-ok")
 
+        if now < self._cooldown_until:
+            rem = int(self._cooldown_until - now) + 1
+            ctx.add_class("status-err")
+            self.lbl_status.set_text(f"Demasiados intentos fallidos. Espera {rem} s.")
+            return
+
+        if self.lock_mode:
+            # En bloqueo de pantalla SIEMPRE validar exclusivamente contra el dueño real del UID de la sesión
+            username = self._locked_owner or pwd.getpwuid(os.getuid()).pw_name
+        else:
+            username = (self.user_combo.get_active_text() or "").strip()
+
+        password = self.ent_pass.get_text()
+        ok, msg = verify_password(username, password, preview=self.preview)
+
         if ok:
+            self._failed_attempts = 0
             self._unlocked = True
             ctx.add_class("status-ok")
             self.lbl_status.set_text("Sesión desbloqueada." if self.lock_mode else ("Bienvenido, " + username + "..."))
             if self.result_file:
                 try:
-                    Path(self.result_file).write_text(f"LOGIN:{username}\n", encoding="utf-8")
+                    rf = Path(self.result_file)
+                    rf.write_text(f"LOGIN:{username}\n", encoding="utf-8")
+                    os.chmod(rf, 0o600)
                 except OSError:
                     pass
             self.exit_code = EXIT_OK
             GLib.timeout_add(250, self.destroy)
         else:
+            self._failed_attempts += 1
+            # Retardo progresivo anti-fuerza bruta (1.5 s base; 10 s a partir de 5 fallos)
+            delay_s = 10.0 if self._failed_attempts >= 5 else 1.5
+            self._cooldown_until = time.monotonic() + delay_s
+            self.btn_enter.set_sensitive(False)
+            self.ent_pass.set_sensitive(False)
+            GLib.timeout_add(int(delay_s * 1000), self._reenable_after_delay)
+
             ctx.add_class("status-err")
-            self.lbl_status.set_text(msg)
+            extra = f" (espera {int(delay_s)} s)" if delay_s >= 5 else ""
+            self.lbl_status.set_text(msg + extra)
             self.ent_pass.set_text("")
-            self.ent_pass.grab_focus()
+
+    def _reenable_after_delay(self):
+        self.btn_enter.set_sensitive(True)
+        self.ent_pass.set_sensitive(True)
+        self.ent_pass.grab_focus()
+        return False
 
     def _finish_with_code(self, code: int):
         if self.lock_mode:

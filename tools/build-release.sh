@@ -34,21 +34,20 @@ mkdir -p "$ROOT_OUT/opt/sos/apps" \
          "$ROOT_OUT/usr/share/icons/hicolor/128x128/apps" \
          "$ROOT_OUT/etc"
 
-# 1. Actualizar version.json del repositorio
-python3 - "$REPO_ROOT/version.json" "$VER" << 'PY'
+# 1. Generar /etc/sos-version.json en el paquete SIN mutar el árbol git salvo con --publish
+python3 - "$REPO_ROOT/version.json" "$ROOT_OUT/etc/sos-version.json" "$VER" << 'PY'
 import datetime, json, sys
-p, ver = sys.argv[1], sys.argv[2]
-data = json.load(open(p, encoding="utf-8"))
+src, dst, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+data = json.load(open(src, encoding="utf-8"))
 data["version"] = ver
 data["released_at"] = datetime.date.today().isoformat()
-with open(p, "w", encoding="utf-8") as fh:
+with open(dst, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
     fh.write("\n")
 PY
-cp -a "$REPO_ROOT/version.json" "$ROOT_OUT/etc/sos-version.json"
 
 # 2. Suite sos-apps (/opt/sos/apps + /usr/local/bin)
-for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
+for app_py in store.py editor.py centinela-hud.py sos-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOT_OUT/opt/sos/apps/$app_py"
     fi
@@ -112,6 +111,10 @@ if [ -d "$ICONS_SRC" ]; then
 fi
 if [ -f "$REPO_ROOT/sos-settings/assets/mykos-sos.png" ]; then
     install -m 644 "$REPO_ROOT/sos-settings/assets/mykos-sos.png" "$ROOT_OUT/usr/share/pixmaps/mykos-sos.png"
+fi
+if [ -d "$REPO_ROOT/sos-settings/assets/wallpapers" ]; then
+    mkdir -p "$ROOT_OUT/usr/share/backgrounds/sos"
+    cp -a "$REPO_ROOT/sos-settings/assets/wallpapers"/*.jpg "$ROOT_OUT/usr/share/backgrounds/sos/" 2>/dev/null || true
 fi
 
 cat > "$ROOT_OUT/usr/share/applications/sos-update.desktop" << 'EOF'
@@ -265,13 +268,30 @@ exit 0
 EOF
 chmod 755 "$STAGE/post-install.sh"
 
-# 8. Empaquetar tar.xz determinista y generar SHA256SUMS + script bootstrap
-(cd "$STAGE" && tar --owner=0 --group=0 -cJf "$DIST_DIR/$PKG_NAME" rootfs post-install.sh)
+# 8. Empaquetar tar.xz determinista (--sort=name + --mtime fijo) y firmar SHA256SUMS con Ed25519
+SOURCE_EPOCh="${SOURCE_DATE_EPOCH:-$(git -C "$REPO_ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
+(cd "$STAGE" && tar --sort=name --mtime="@${SOURCE_EPOCh}" --owner=0 --group=0 --numeric-owner -cJf "$DIST_DIR/$PKG_NAME" rootfs post-install.sh)
 cp -a "$REPO_ROOT/tools/bootstrap-sos-update.sh" "$DIST_DIR/bootstrap-sos-update.sh"
 chmod 755 "$DIST_DIR/bootstrap-sos-update.sh"
 rm -rf "$STAGE"
 
 (cd "$DIST_DIR" && sha256sum "$PKG_NAME" bootstrap-sos-update.sh > SHA256SUMS)
+
+SIGN_KEY="${SOS_SIGNING_KEY:-$HOME/.config/sos-signing/sos-release-ed25519.key}"
+PUB_KEY="$REPO_ROOT/tools/sos-release-ed25519.pub"
+ASSETS_TO_UPLOAD=("$DIST_DIR/$PKG_NAME" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/bootstrap-sos-update.sh")
+
+if [ -f "$SIGN_KEY" ]; then
+    openssl pkeyutl -sign -inkey "$SIGN_KEY" -rawin -in "$DIST_DIR/SHA256SUMS" -out "$DIST_DIR/SHA256SUMS.sig"
+    openssl pkeyutl -verify -pubin -inkey "$PUB_KEY" -rawin -in "$DIST_DIR/SHA256SUMS" -sigfile "$DIST_DIR/SHA256SUMS.sig" >/dev/null
+    echo "[OK] Firma criptográfica Ed25519 generada y verificada: SHA256SUMS.sig"
+    ASSETS_TO_UPLOAD+=("$DIST_DIR/SHA256SUMS.sig")
+elif [ "$PUBLISH" = "--publish" ]; then
+    echo "[ERROR] No se encontró la clave privada Ed25519 en $SIGN_KEY para firmar la Release." >&2
+    exit 1
+else
+    echo "[WARN] Clave privada Ed25519 no presente ($SIGN_KEY); build local sin SHA256SUMS.sig."
+fi
 
 echo "==> Artefactos generados en $DIST_DIR:"
 ls -lh "$DIST_DIR"
@@ -279,15 +299,15 @@ cat "$DIST_DIR/SHA256SUMS"
 
 if [ "$PUBLISH" = "--publish" ]; then
     NOTES_FILE="${3:-}"
-    echo "==> Publicando Release $TAG en GitHub (eskib0/SOS)..."
+    echo "==> Publicando Release $TAG firmada en GitHub (eskib0/SOS)..."
     if gh release view "$TAG" --repo eskib0/SOS >/dev/null 2>&1; then
-        gh release upload "$TAG" "$DIST_DIR/$PKG_NAME" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/bootstrap-sos-update.sh" --clobber --repo eskib0/SOS
+        gh release upload "$TAG" "${ASSETS_TO_UPLOAD[@]}" --clobber --repo eskib0/SOS
     else
         if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
-            gh release create "$TAG" "$DIST_DIR/$PKG_NAME" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/bootstrap-sos-update.sh" \
+            gh release create "$TAG" "${ASSETS_TO_UPLOAD[@]}" \
                 --repo eskib0/SOS --title "MyKOS SOS $TAG" --notes-file "$NOTES_FILE"
         else
-            gh release create "$TAG" "$DIST_DIR/$PKG_NAME" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/bootstrap-sos-update.sh" \
+            gh release create "$TAG" "${ASSETS_TO_UPLOAD[@]}" \
                 --repo eskib0/SOS --title "MyKOS SOS $TAG" --generate-notes
         fi
     fi

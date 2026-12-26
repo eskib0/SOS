@@ -4,7 +4,15 @@ __pycache__/
 *.bak-*
 *~
 .DS_Store
+.env
+.env.*
+*.key
+*.pem
+*.sig
 dist/
+*.tar.xz
+*.tar.gz
+*.tar.zst
 *.iso
 *.img
 *.gguf

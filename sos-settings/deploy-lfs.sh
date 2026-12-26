@@ -2,7 +2,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMG="/home/ruben/MyKOS-lfs/lfs-disk.img"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CALLER_USER="${SUDO_USER:-${USER:-root}}"
+CALLER_HOME="$(getent passwd "$CALLER_USER" 2>/dev/null | cut -d: -f6)"
+[ -z "$CALLER_HOME" ] && CALLER_HOME="$HOME"
+SOS_LFS_DIR="${SOS_LFS_DIR:-$CALLER_HOME/MyKOS-lfs}"
+IMG="${SOS_DISK_IMG:-$SOS_LFS_DIR/lfs-disk.img}"
 MNT="/mnt/lfs"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -43,7 +48,7 @@ install -m 755 "$SCRIPT_DIR/sos-power-menu.py" "$MNT/usr/local/bin/sos-power-men
 install -m 755 "$SCRIPT_DIR/sos-calendar-panel.py" "$MNT/usr/local/bin/sos-calendar-panel"
 install -m 755 "$SCRIPT_DIR/sos-app-menu.py" "$MNT/usr/local/bin/sos-app-menu"
 
-APPS_DIR="/home/ruben/.mykos/workspace/sos-apps"
+APPS_DIR="$REPO_ROOT/sos-apps"
 if [ -f "$APPS_DIR/store.py" ]; then
     mkdir -p "$MNT/opt/sos/apps"
     install -m 755 "$APPS_DIR/store.py" "$MNT/opt/sos/apps/store.py"
@@ -68,19 +73,10 @@ StartupNotify=true
 EOF
     chmod 644 "$MNT/usr/share/applications/sos-editor.desktop"
 
-    mkdir -p "$MNT/etc/xdg" "$MNT/home/ruben/.config"
-    for ma in "$MNT/etc/xdg/mimeapps.list" "$MNT/home/ruben/.config/mimeapps.list"; do
-        if [ ! -f "$ma" ]; then
-            printf "[Default Applications]\ntext/plain=sos-editor.desktop;\n" > "$ma"
-        elif ! grep -q "text/plain=" "$ma"; then
-            if grep -q "\[Default Applications\]" "$ma"; then
-                sed -i '/\[Default Applications\]/a text/plain=sos-editor.desktop;' "$ma"
-            else
-                printf "\n[Default Applications]\ntext/plain=sos-editor.desktop;\n" >> "$ma"
-            fi
-        fi
-    done
-    chown -R 1000:1000 "$MNT/home/ruben/.config" 2>/dev/null || true
+    mkdir -p "$MNT/etc/xdg"
+    if [ ! -f "$MNT/etc/xdg/mimeapps.list" ]; then
+        printf "[Default Applications]\ntext/plain=sos-editor.desktop;\n" > "$MNT/etc/xdg/mimeapps.list"
+    fi
 fi
 
 # Unificar Centro de Control y Apariencia en sos-settings moderno
@@ -107,10 +103,6 @@ case ":$PATH:" in
 esac
 EOF
 chmod 644 "$MNT/etc/profile.d/local-bin.sh"
-if [ -d "$MNT/home/ruben" ] && ! grep -q '/usr/local/bin' "$MNT/home/ruben/.bashrc" 2>/dev/null; then
-    echo 'export PATH="/usr/local/bin:$PATH"' >> "$MNT/home/ruben/.bashrc"
-    chown 1000:1000 "$MNT/home/ruben/.bashrc" 2>/dev/null || true
-fi
 
 cat > "$MNT/usr/share/applications/sos-settings.desktop" << 'EOF'
 [Desktop Entry]

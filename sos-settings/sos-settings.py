@@ -223,9 +223,9 @@ def run_as_root_with_dialog(parent, script_text, reason="Esta acción requiere p
 
     use_sudo = shutil.which("sudo") is not None
     mode_combo = Gtk.ComboBoxText()
-    mode_combo.append("root", "Contraseña de root (su)")
     if use_sudo:
         mode_combo.append("sudo", f"Contraseña de {os.environ.get('USER', 'usuario')} (sudo)")
+    mode_combo.append("root", "Contraseña de root (su)")
     mode_combo.set_active(0)
     box.pack_start(mode_combo, False, False, 0)
 
@@ -689,10 +689,22 @@ class NetworkPanel(BasePanel):
         import threading
 
         def work():
-            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
             if password:
-                cmd.extend(["password", password])
-            ok, out, err = run_cmd(cmd, timeout=25)
+                # Pasar la clave Wi-Fi por stdin (--ask) para que NUNCA sea visible en `ps aux` / `/proc/<pid>/cmdline`
+                try:
+                    p = subprocess.run(
+                        ["nmcli", "--ask", "dev", "wifi", "connect", ssid],
+                        input=password + "\n",
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=25,
+                    )
+                    ok, out, err = (p.returncode == 0), p.stdout.strip(), p.stderr.strip()
+                except Exception as exc:
+                    ok, out, err = False, "", str(exc)
+            else:
+                ok, out, err = run_cmd(["nmcli", "dev", "wifi", "connect", ssid], timeout=25)
             def done():
                 if ok:
                     self.win.notify(f"Conectado correctamente a «{ssid}».", "info")

@@ -35,6 +35,40 @@ BACKUP_ROOT = Path("/var/backups/sos")
 LOG_FILE = Path("/var/log/sos-update.log")
 USER_AGENT = "MyKOS-SOS-Updater/13.0 (+https://github.com/eskib0/SOS)"
 
+# Clave pública oficial Ed25519 de MyKOS SOS (la clave privada nunca reside en el repositorio ni en GitHub)
+SOS_RELEASE_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAJIfFiKDYc/CtGYlRqFQ1RmnO/jEYEOpvOiiaQzAFCSc=
+-----END PUBLIC KEY-----
+"""
+
+
+def verify_ed25519_signature(data_file: Path, sig_file: Path, pubkey_pem: str = SOS_RELEASE_PUBKEY_PEM) -> bool:
+    """Verifica con OpenSSL Ed25519 que SHA256SUMS fue firmado por la clave privada offline del autor."""
+    if not data_file.is_file() or not sig_file.is_file():
+        return False
+    openssl_bin = shutil.which("openssl") or "/usr/bin/openssl"
+    if not Path(openssl_bin).is_file():
+        raise RuntimeError("No se encontró 'openssl' para verificar la firma criptográfica Ed25519.")
+    with tempfile.NamedTemporaryFile("w", suffix=".pub", delete=False, encoding="utf-8") as pub_f:
+        pub_f.write(pubkey_pem)
+        pub_path = Path(pub_f.name)
+    try:
+        r = subprocess.run(
+            [
+                openssl_bin, "pkeyutl", "-verify",
+                "-pubin", "-inkey", str(pub_path),
+                "-rawin", "-in", str(data_file),
+                "-sigfile", str(sig_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        return r.returncode == 0
+    finally:
+        pub_path.unlink(missing_ok=True)
+
 
 def log_msg(msg: str):
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -142,12 +176,15 @@ def check_remote_release() -> dict:
 
     pkg_asset = None
     sums_asset = None
+    sig_asset = None
     for a in assets:
         aname = str(a.get("name") or "")
         if aname.startswith("sos-update-") and aname.endswith(".tar.xz"):
             pkg_asset = a
         elif aname in ("SHA256SUMS", "SHA256SUMS.txt"):
             sums_asset = a
+        elif aname in ("SHA256SUMS.sig", "SHA256SUMS.txt.sig"):
+            sig_asset = a
 
     return {
         "local_version": local_ver,
@@ -160,6 +197,7 @@ def check_remote_release() -> dict:
         "update_available": is_newer_version(remote_ver, local_ver),
         "pkg_asset": pkg_asset,
         "sums_asset": sums_asset,
+        "sig_asset": sig_asset,
     }
 
 
@@ -169,14 +207,59 @@ def list_backups() -> list[Path]:
     return sorted([p for p in BACKUP_ROOT.iterdir() if p.is_dir() and (p / "manifest.json").is_file()], reverse=True)
 
 
+def _validate_tar_member(member: tarfile.TarInfo, dst_real: str, rootfs_prefix: str = "rootfs"):
+    """Bloquea traversals, dispositivos, FIFOs, hardlinks externos, symlinks que escapen de rootfs y bits setuid/setgid."""
+    raw_name = member.name.lstrip("./")
+    if not raw_name:
+        return
+    parts = Path(member.name).parts
+    if member.name.startswith("/") or ".." in parts:
+        raise RuntimeError(f"Ruta insegura bloqueada en tar: {member.name}")
+    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+        raise RuntimeError(f"Dispositivo especial o FIFO bloqueado en tar: {member.name}")
+
+    target_norm = os.path.normpath(os.path.join(dst_real, member.name))
+    if not (target_norm == dst_real or target_norm.startswith(dst_real + os.sep)):
+        raise RuntimeError(f"Escape de directorio bloqueado en tar: {member.name}")
+
+    if member.issym():
+        lnk = member.linkname
+        if ".." in Path(lnk).parts:
+            # Resolver destino relativo al directorio padre dentro del árbol extraído
+            resolved = os.path.normpath(os.path.join(os.path.dirname(target_norm), lnk))
+            allowed_root = os.path.join(dst_real, rootfs_prefix) if raw_name.startswith(rootfs_prefix + "/") else dst_real
+            if not (resolved == allowed_root or resolved.startswith(allowed_root + os.sep)):
+                raise RuntimeError(f"Symlink escapando del árbol permitido: {member.name} -> {lnk}")
+        elif lnk.startswith("/"):
+            # En un paquete rootfs, los symlinks absolutos (/opt/sos/apps/...) son válidos dentro del rootfs instalado,
+            # pero nunca pueden contener '..' ni apuntar fuera al resolverse en el staging
+            if not raw_name.startswith(rootfs_prefix + "/"):
+                raise RuntimeError(f"Symlink absoluto fuera de rootfs bloqueado: {member.name} -> {lnk}")
+    elif member.islnk():
+        lnk_target = os.path.normpath(os.path.join(dst_real, member.linkname))
+        if not (lnk_target == dst_real or lnk_target.startswith(dst_real + os.sep)):
+            raise RuntimeError(f"Hardlink externo bloqueado en tar: {member.name} -> {member.linkname}")
+
+    # Limpiar bits setuid / setgid / sticky en ficheros regulares
+    if member.isfile():
+        member.mode &= 0o0777
+
+
 def _safe_extract_tar(tar_path: Path, dst_dir: Path):
+    dst_dir.mkdir(parents=True, exist_ok=True)
     dst_real = os.path.realpath(dst_dir)
     with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
-            target_path = os.path.realpath(os.path.join(dst_real, member.name))
-            if not (target_path == dst_real or target_path.startswith(dst_real + os.sep)):
-                raise RuntimeError(f"Ruta insegura bloqueada en el paquete: {member.name}")
-        tf.extractall(dst_dir)
+        members = tf.getmembers()
+        for member in members:
+            _validate_tar_member(member, dst_real, rootfs_prefix="rootfs")
+        # Comprobar además que ningún componente intermedio ya extraído sea symlink que redirija fuera
+        for member in members:
+            cur = Path(dst_real)
+            for part in Path(member.name).parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RuntimeError(f"Escritura a través de directorio symlink bloqueada: {member.name}")
+            tf.extract(member, dst_dir, set_attrs=True)
 
 
 def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_progress=None) -> int:
@@ -214,23 +297,34 @@ def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_p
 
         pkg_asset = info["pkg_asset"]
         sums_asset = info["sums_asset"]
-        if not pkg_asset or not sums_asset:
+        sig_asset = info.get("sig_asset")
+        if not pkg_asset or not sums_asset or not sig_asset:
             raise RuntimeError(
-                f"La release {info['tag_name']} no contiene los assets requeridos (sos-update-*.tar.xz y SHA256SUMS)."
+                f"La release {info['tag_name']} no incluye paquete + SHA256SUMS + firma criptográfica SHA256SUMS.sig."
             )
 
         pkg_name = pkg_asset["name"]
         pkg_url = pkg_asset["browser_download_url"]
         sums_url = sums_asset["browser_download_url"]
+        sig_url = sig_asset["browser_download_url"]
 
         with tempfile.TemporaryDirectory(prefix="sos-update-") as tmpd:
             tmp = Path(tmpd)
             pkg_file = tmp / pkg_name
             sums_file = tmp / "SHA256SUMS"
+            sig_file = tmp / "SHA256SUMS.sig"
 
-            status(f"Descargando {pkg_name} y firmas SHA-256...")
-            log(f"==> Descargando {sums_url}")
+            status(f"Descargando firmas Ed25519 y {pkg_name}...")
+            log(f"==> Descargando {sums_url} y {sig_url}")
             download_file(sums_url, sums_file, timeout=30)
+            download_file(sig_url, sig_file, timeout=30)
+
+            status("Verificando firma de autor Ed25519 sobre SHA256SUMS...")
+            if not verify_ed25519_signature(sums_file, sig_file):
+                raise RuntimeError(
+                    "¡ALERTA DE SEGURIDAD! Firma criptográfica Ed25519 inválida en SHA256SUMS. Actualización bloqueada."
+                )
+            log("[OK] Firma criptográfica Ed25519 verificada (clave oficial MyKOS SOS).")
 
             log(f"==> Descargando {pkg_url}")
             download_file(
@@ -240,7 +334,7 @@ def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_p
                 timeout=300,
             )
 
-            status("Verificando firma criptográfica SHA-256...")
+            status("Verificando hash criptográfico SHA-256...")
             progress(0.60, "Verificando SHA-256...")
             expected_hash = None
             for line in sums_file.read_text(encoding="utf-8", errors="replace").splitlines():

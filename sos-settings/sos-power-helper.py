@@ -31,7 +31,19 @@ def _load_libcrypt():
     return None
 
 
+def _is_live_overlay() -> bool:
+    try:
+        return " / overlay " in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def verify_user(username: str, password: str) -> bool:
+    # Si se invoca vía sudo, únicamente permitir verificar la identidad del propio SUDO_USER llamante (o root)
+    sudo_caller = os.environ.get("SUDO_USER", "").strip()
+    if sudo_caller and sudo_caller != "root" and username != sudo_caller:
+        return False
+
     try:
         pwd.getpwnam(username)
     except KeyError:
@@ -51,7 +63,9 @@ def verify_user(username: str, password: str) -> bool:
     if shadow_hash is None or shadow_hash in ("!", "*", "!!", "!*"):
         return False
     if shadow_hash == "":
-        return True
+        return bool(username == "sos" and _is_live_overlay())
+    if not password:
+        return False
 
     lib = _load_libcrypt()
     if lib is None:
