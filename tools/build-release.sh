@@ -48,7 +48,7 @@ PY
 cp -a "$REPO_ROOT/version.json" "$ROOT_OUT/etc/sos-version.json"
 
 # 2. Suite sos-apps (/opt/sos/apps + /usr/local/bin)
-for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py; do
+for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOT_OUT/opt/sos/apps/$app_py"
     fi
@@ -57,6 +57,11 @@ ln -sf /opt/sos/apps/store.py "$ROOT_OUT/usr/local/bin/sos-store"
 ln -sf /opt/sos/apps/editor.py "$ROOT_OUT/usr/local/bin/sos-editor"
 ln -sf /opt/sos/apps/centinela-hud.py "$ROOT_OUT/usr/local/bin/sos-centinela-hud"
 ln -sf /opt/sos/apps/sos-update.py "$ROOT_OUT/usr/local/bin/sos-update"
+ln -sf /opt/sos/apps/sos-monitor.py "$ROOT_OUT/usr/local/bin/sos-monitor"
+ln -sf /opt/sos/apps/sos-viewer.py "$ROOT_OUT/usr/local/bin/sos-viewer"
+ln -sf /opt/sos/apps/sos-screenshot.py "$ROOT_OUT/usr/local/bin/sos-screenshot"
+ln -sf /opt/sos/apps/sos-archive.py "$ROOT_OUT/usr/local/bin/sos-archive"
+ln -sf /opt/sos/apps/sos-deb.py "$ROOT_OUT/usr/local/bin/sos-deb"
 
 # 3. Suite sos-settings (/usr/local/bin)
 for s_app in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login; do
@@ -69,7 +74,7 @@ if [ -f "$REPO_ROOT/sos-settings/sos-dm.sh" ]; then
 fi
 
 # Enlaces espejo en /usr/bin para garantizar disponibilidad universal en PATH
-for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-dm; do
+for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-monitor sos-viewer sos-screenshot sos-archive sos-deb sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-dm; do
     ln -sf "/usr/local/bin/$bin_name" "$ROOT_OUT/usr/bin/$bin_name"
 done
 
@@ -96,10 +101,10 @@ if [ -d "$REPO_ROOT/sos-iso/generic-libs" ]; then
     done
 fi
 
-# 6. Iconos y lanzador .desktop de sos-update
+# 6. Iconos, lanzadores .desktop y asociaciones MIME por defecto para Thunar
 ICONS_SRC="$REPO_ROOT/sos-settings/assets/icons"
 if [ -d "$ICONS_SRC" ]; then
-    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png; do
+    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png; do
         [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$ROOT_OUT/usr/share/pixmaps/$ico"
         [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$ROOT_OUT/usr/share/icons/hicolor/128x128/apps/$ico"
         [ -f "$ICONS_SRC/64x64/$ico" ] && install -m 644 "$ICONS_SRC/64x64/$ico" "$ROOT_OUT/usr/share/icons/hicolor/64x64/apps/$ico"
@@ -107,7 +112,6 @@ if [ -d "$ICONS_SRC" ]; then
 fi
 if [ -f "$REPO_ROOT/sos-settings/assets/mykos-sos.png" ]; then
     install -m 644 "$REPO_ROOT/sos-settings/assets/mykos-sos.png" "$ROOT_OUT/usr/share/pixmaps/mykos-sos.png"
-    install -m 644 "$REPO_ROOT/sos-settings/assets/mykos-sos.png" "$ROOT_OUT/usr/share/pixmaps/sos-update.png"
 fi
 
 cat > "$ROOT_OUT/usr/share/applications/sos-update.desktop" << 'EOF'
@@ -123,12 +127,140 @@ Terminal=false
 Categories=System;Settings;
 StartupNotify=true
 EOF
-chmod 644 "$ROOT_OUT/usr/share/applications/sos-update.desktop"
 
-# 7. Hook post-instalación idempotente
+cat > "$ROOT_OUT/usr/share/applications/sos-monitor.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Monitor del Sistema
+GenericName=Monitor de Recursos y Servicios
+Comment=Gráficas de CPU, RAM, Red, gestor de procesos y servicios SysVinit
+Exec=/usr/local/bin/sos-monitor
+Icon=/usr/share/pixmaps/sos-monitor.png
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-viewer.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Visor de Imágenes SOS
+GenericName=Visor de Imágenes
+Comment=Abre fotos, haz zoom, rota y aplica fondos de escritorio
+Exec=/usr/local/bin/sos-viewer %f
+Icon=/usr/share/pixmaps/sos-viewer.png
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/svg+xml;image/tiff;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-screenshot.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Capturador de Pantalla
+GenericName=Captura de Pantalla
+Comment=Captura la pantalla completa o recorta un área con el ratón
+Exec=/usr/local/bin/sos-screenshot
+Icon=/usr/share/pixmaps/sos-screenshot.png
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-archive.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Gestor de Comprimidos SOS
+GenericName=Gestor de Archivos Comprimidos
+Comment=Abre, extrae y crea archivos .zip, .tar.gz, .tar.xz y .tar.zst
+Exec=/usr/local/bin/sos-archive %f
+Icon=/usr/share/pixmaps/sos-archive.png
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/gzip;application/x-xz;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-deb.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Instalador de Paquetes .deb
+GenericName=Instalador Debian para SOS
+Comment=Inspecciona, instala y desinstala paquetes .deb en MyKOS SOS
+Exec=/usr/local/bin/sos-deb %f
+Icon=/usr/share/pixmaps/sos-deb.png
+Terminal=false
+Categories=System;PackageManager;
+MimeType=application/vnd.debian.binary-package;application/x-deb;
+StartupNotify=true
+EOF
+
+chmod 644 "$ROOT_OUT/usr/share/applications"/sos-*.desktop
+
+cat > "$ROOT_OUT/usr/share/applications/mimeapps.list" << 'EOF'
+[Default Applications]
+application/vnd.debian.binary-package=sos-deb.desktop
+application/x-deb=sos-deb.desktop
+application/zip=sos-archive.desktop
+application/x-tar=sos-archive.desktop
+application/x-compressed-tar=sos-archive.desktop
+application/x-xz-compressed-tar=sos-archive.desktop
+application/x-bzip-compressed-tar=sos-archive.desktop
+application/x-zstd-compressed-tar=sos-archive.desktop
+image/png=sos-viewer.desktop
+image/jpeg=sos-viewer.desktop
+image/webp=sos-viewer.desktop
+image/bmp=sos-viewer.desktop
+image/gif=sos-viewer.desktop
+image/svg+xml=sos-viewer.desktop
+text/plain=sos-editor.desktop
+EOF
+chmod 644 "$ROOT_OUT/usr/share/applications/mimeapps.list"
+
+# 7. Hook post-instalación idempotente (permisos, multiarch ldconfig, anclados en menú y tecla Print)
 cat > "$STAGE/post-install.sh" << 'EOF'
 #!/bin/sh
 chmod 755 /usr/local/bin/sos-* /opt/sos/apps/*.py 2>/dev/null || true
+mkdir -p /etc/ld.so.conf.d /var/lib/sos-deb/packages
+if [ ! -f /etc/ld.so.conf.d/debian-multiarch.conf ]; then
+    printf "/usr/lib/x86_64-linux-gnu\n/usr/local/lib/x86_64-linux-gnu\n" > /etc/ld.so.conf.d/debian-multiarch.conf
+fi
+command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+
+# Anclar las nuevas utilidades en panel.json de los usuarios existentes sin borrar su personalización
+python3 - << 'PY' 2>/dev/null || true
+import glob, json
+from pathlib import Path
+
+new_apps = [
+    "sos-update.desktop",
+    "sos-monitor.desktop",
+    "sos-deb.desktop",
+    "sos-screenshot.desktop",
+    "sos-archive.desktop",
+    "sos-viewer.desktop",
+]
+for p_str in glob.glob("/home/*/.config/mykos-sos/panel.json") + ["/etc/skel/.config/mykos-sos/panel.json"]:
+    p = Path(p_str)
+    if not p.is_file():
+        continue
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        pinned = data.get("pinned_apps", [])
+        for a in new_apps:
+            if a not in pinned:
+                pinned.append(a)
+        data["pinned_apps"] = pinned
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+PY
 exit 0
 EOF
 chmod 755 "$STAGE/post-install.sh"

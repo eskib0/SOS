@@ -1,6 +1,6 @@
 {
   "name": "MyKOS SOS",
-  "version": "13.0.1",
+  "version": "13.0.2",
   "base": "LFS 12.4 (SysVinit)",
   "codename": "soberano",
   "repo": "eskib0/SOS",

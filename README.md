@@ -14,6 +14,11 @@ SOS/
 │   └── sos-installer.py     # Instalador gráfico GTK3 + worker privilegiado con unsquashfs multihilo
 ├── sos-apps/                # Suite de aplicaciones nativas MyKOS SOS (Python 3 + GTK3)
 │   ├── sos-update.py        # Actualizador online OTA (GitHub Releases + verificación SHA-256 + rollback)
+│   ├── sos-deb.py           # Instalador nativo de paquetes .deb con adaptador multiarch LFS + ldd
+│   ├── sos-monitor.py       # Monitor de recursos en vivo (Cairo), procesos y servicios SysVinit
+│   ├── sos-viewer.py        # Visor de imágenes rápido con zoom, rotación y selector de fondo
+│   ├── sos-screenshot.py    # Capturador de pantalla completa y recorte interactivo de área
+│   ├── sos-archive.py       # Gestor de comprimidos (.zip, .tar.gz, .tar.xz, .tar.bz2, .tar.zst)
 │   ├── store.py             # Tienda de Software MyKOS SOS (Flathub + Capa Superior MyKOS)
 │   ├── centinela-hud.py     # Interfaz gráfica del asistente local Centinela SOS
 │   └── editor.py            # Editor ligero de texto y código

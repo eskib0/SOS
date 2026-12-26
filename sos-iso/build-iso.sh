@@ -334,7 +334,7 @@ fi
 
 # Sincronizar aplicaciones de sos-apps (/opt/sos/apps/)
 mkdir -p "$ROOTFS/opt/sos/apps" "$ROOTFS/usr/local/bin"
-for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py; do
+for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOTFS/opt/sos/apps/$app_py"
     fi
@@ -343,6 +343,11 @@ ln -sf /opt/sos/apps/store.py "$ROOTFS/usr/local/bin/sos-store"
 ln -sf /opt/sos/apps/editor.py "$ROOTFS/usr/local/bin/sos-editor"
 ln -sf /opt/sos/apps/centinela-hud.py "$ROOTFS/usr/local/bin/sos-centinela-hud"
 ln -sf /opt/sos/apps/sos-update.py "$ROOTFS/usr/local/bin/sos-update"
+ln -sf /opt/sos/apps/sos-monitor.py "$ROOTFS/usr/local/bin/sos-monitor"
+ln -sf /opt/sos/apps/sos-viewer.py "$ROOTFS/usr/local/bin/sos-viewer"
+ln -sf /opt/sos/apps/sos-screenshot.py "$ROOTFS/usr/local/bin/sos-screenshot"
+ln -sf /opt/sos/apps/sos-archive.py "$ROOTFS/usr/local/bin/sos-archive"
+ln -sf /opt/sos/apps/sos-deb.py "$ROOTFS/usr/local/bin/sos-deb"
 if [ -f "$REPO_ROOT/version.json" ]; then
     install -m 644 "$REPO_ROOT/version.json" "$ROOTFS/etc/sos-version.json"
 fi
@@ -723,9 +728,14 @@ cat > "$SKEL/.config/mykos-sos/panel.json" << 'EOF'
     "sos-installer.desktop",
     "sos-settings.desktop",
     "sos-update.desktop",
+    "sos-monitor.desktop",
     "sos-store.desktop",
+    "sos-deb.desktop",
     "sos-editor.desktop",
     "sos-centinela-hud.desktop",
+    "sos-screenshot.desktop",
+    "sos-archive.desktop",
+    "sos-viewer.desktop",
     "xfce4-terminal.desktop",
     "thunar.desktop",
     "firefox.desktop",
@@ -1038,7 +1048,7 @@ mkdir -p "$ROOTFS/usr/share/pixmaps" \
          "$ROOTFS/usr/share/icons/hicolor/64x64/apps" \
          "$ROOTFS/usr/share/icons/hicolor/128x128/apps"
 if [ -d "$ICONS_SRC" ]; then
-    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png; do
+    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png; do
         if [ -f "$ICONS_SRC/$ico" ]; then
             install -m 644 "$ICONS_SRC/$ico" "$ROOTFS/usr/share/pixmaps/$ico"
             install -m 644 "$ICONS_SRC/$ico" "$ROOTFS/usr/share/icons/hicolor/128x128/apps/$ico"
@@ -1050,7 +1060,6 @@ if [ -d "$ICONS_SRC" ]; then
 fi
 if [ -f "$REPO_ROOT/sos-settings/assets/mykos-sos.png" ]; then
     install -m 644 "$REPO_ROOT/sos-settings/assets/mykos-sos.png" "$ROOTFS/usr/share/pixmaps/mykos-sos.png"
-    install -m 644 "$REPO_ROOT/sos-settings/assets/mykos-sos.png" "$ROOTFS/usr/share/pixmaps/sos-update.png"
 fi
 
 cat > "$ROOTFS/usr/share/applications/sos-update.desktop" << 'EOF'
@@ -1066,7 +1075,100 @@ Terminal=false
 Categories=System;Settings;
 StartupNotify=true
 EOF
-chmod 644 "$ROOTFS/usr/share/applications/sos-update.desktop"
+
+cat > "$ROOTFS/usr/share/applications/sos-monitor.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Monitor del Sistema
+GenericName=Monitor de Recursos y Servicios
+Comment=Gráficas de CPU, RAM, Red, gestor de procesos y servicios SysVinit
+Exec=/usr/local/bin/sos-monitor
+Icon=/usr/share/pixmaps/sos-monitor.png
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-viewer.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Visor de Imágenes SOS
+GenericName=Visor de Imágenes
+Comment=Abre fotos, haz zoom, rota y aplica fondos de escritorio
+Exec=/usr/local/bin/sos-viewer %f
+Icon=/usr/share/pixmaps/sos-viewer.png
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/svg+xml;image/tiff;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-screenshot.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Capturador de Pantalla
+GenericName=Captura de Pantalla
+Comment=Captura la pantalla completa o recorta un área con el ratón
+Exec=/usr/local/bin/sos-screenshot
+Icon=/usr/share/pixmaps/sos-screenshot.png
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-archive.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Gestor de Comprimidos SOS
+GenericName=Gestor de Archivos Comprimidos
+Comment=Abre, extrae y crea archivos .zip, .tar.gz, .tar.xz y .tar.zst
+Exec=/usr/local/bin/sos-archive %f
+Icon=/usr/share/pixmaps/sos-archive.png
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/gzip;application/x-xz;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-deb.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Instalador de Paquetes .deb
+GenericName=Instalador Debian para SOS
+Comment=Inspecciona, instala y desinstala paquetes .deb en MyKOS SOS
+Exec=/usr/local/bin/sos-deb %f
+Icon=/usr/share/pixmaps/sos-deb.png
+Terminal=false
+Categories=System;PackageManager;
+MimeType=application/vnd.debian.binary-package;application/x-deb;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/mimeapps.list" << 'EOF'
+[Default Applications]
+application/vnd.debian.binary-package=sos-deb.desktop
+application/x-deb=sos-deb.desktop
+application/zip=sos-archive.desktop
+application/x-tar=sos-archive.desktop
+application/x-compressed-tar=sos-archive.desktop
+application/x-xz-compressed-tar=sos-archive.desktop
+application/x-bzip-compressed-tar=sos-archive.desktop
+application/x-zstd-compressed-tar=sos-archive.desktop
+image/png=sos-viewer.desktop
+image/jpeg=sos-viewer.desktop
+image/webp=sos-viewer.desktop
+image/bmp=sos-viewer.desktop
+image/gif=sos-viewer.desktop
+image/svg+xml=sos-viewer.desktop
+text/plain=sos-editor.desktop
+EOF
+cp -f "$ROOTFS/usr/share/applications/mimeapps.list" "$SKEL/.config/mimeapps.list"
+chmod 644 "$ROOTFS/usr/share/applications"/sos-*.desktop "$ROOTFS/usr/share/applications/mimeapps.list"
 
 # Eliminar lanzador duplicado sos-hud.desktop (se deja únicamente sos-centinela-hud.desktop)
 rm -f "$ROOTFS/usr/share/applications/sos-hud.desktop"
