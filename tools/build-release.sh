@@ -283,9 +283,9 @@ command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null
 
 # Asegurar auto-desbloqueo RFKILL / USB Wi-Fi ZeroCD al arrancar NetworkManager y aplicarlo en caliente ahora
 if [ -f /etc/rc.d/init.d/networkmanager ] && ! grep -q "wifi-recover" /etc/rc.d/init.d/networkmanager; then
-    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' /etc/rc.d/init.d/networkmanager 2>/dev/null || true
+    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      timeout 5 /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' /etc/rc.d/init.d/networkmanager 2>/dev/null || true
 fi
-[ -x /usr/local/bin/sos-power-helper ] && /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true
+[ -x /usr/local/bin/sos-power-helper ] && timeout 5 /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true
 
 # Automontaje USB: marcador en Thunar + montar ahora los USB ya conectados
 mkdir -p /media

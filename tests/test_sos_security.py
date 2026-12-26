@@ -292,6 +292,10 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
             self.assertIsNone(h.USB_DEV_RE.match(bad))
         self.assertEqual(h.usb_mount("../etc"), 2)
 
+    def test_15_wifi_recover_never_recursively_starts_networkmanager_init(self):
+        src = (REPO_ROOT / "sos-settings" / "sos-power-helper.py").read_text(encoding="utf-8")
+        self.assertNotIn("/etc/rc.d/init.d/networkmanager", src)
+
 
 if __name__ == "__main__":
     unittest.main()

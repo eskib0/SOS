@@ -828,7 +828,7 @@ chmod 644 "$ROOTFS/usr/share/applications/sos-usb-eject.desktop"
 
 # Desbloquear RFKILL (incluyendo el falso hard-block de ideapad_laptop en Lenovo B590) antes de arrancar NetworkManager
 if [ -f "$ROOTFS/etc/rc.d/init.d/networkmanager" ] && ! grep -q "wifi-recover" "$ROOTFS/etc/rc.d/init.d/networkmanager"; then
-    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' "$ROOTFS/etc/rc.d/init.d/networkmanager" || true
+    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      timeout 5 /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' "$ROOTFS/etc/rc.d/init.d/networkmanager" || true
 fi
 
 # Instalar soporte de teclado español (loadkeys + es.kmap.gz) y fuente grande TTY (sos-big.psf.gz)

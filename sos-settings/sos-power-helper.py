@@ -217,8 +217,11 @@ def recover_wifi() -> int:
 
     for rfk_bin in ("/usr/sbin/rfkill", "/sbin/rfkill"):
         if Path(rfk_bin).exists():
-            subprocess.run([rfk_bin, "unblock", "wifi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run([rfk_bin, "unblock", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for args in ([rfk_bin, "unblock", "wifi"], [rfk_bin, "unblock", "all"]):
+                try:
+                    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                except Exception:
+                    pass
             break
 
     if rfkill_root.is_dir():
@@ -230,20 +233,26 @@ def recover_wifi() -> int:
 
     for udev_bin in ("/bin/udevadm", "/usr/bin/udevadm", "/sbin/udevadm"):
         if Path(udev_bin).exists():
-            subprocess.run(
-                [udev_bin, "trigger", "--action=add", "--subsystem-match=pci", "--subsystem-match=usb", "--subsystem-match=net"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            subprocess.run([udev_bin, "settle", "--timeout=4"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.run(
+                    [udev_bin, "trigger", "--action=add", "--subsystem-match=pci", "--subsystem-match=usb", "--subsystem-match=net"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                subprocess.run([udev_bin, "settle", "--timeout=2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            except Exception:
+                pass
             break
 
-    nm_init = Path("/etc/rc.d/init.d/networkmanager")
-    if nm_init.is_file() and subprocess.run(["pgrep", "-x", "NetworkManager"], stdout=subprocess.DEVNULL).returncode != 0:
-        subprocess.run([str(nm_init), "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+    # Nunca invocar /etc/rc.d/init.d/networkmanager desde aquí (evita recursión infinita al arrancar NM).
+    # Solo reactivar la radio vía nmcli si NetworkManager ya está corriendo.
     if shutil.which("nmcli"):
-        subprocess.run(["nmcli", "radio", "wifi", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if subprocess.run(["pgrep", "-x", "NetworkManager"], stdout=subprocess.DEVNULL, timeout=2).returncode == 0:
+                subprocess.run(["nmcli", "radio", "wifi", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
 
     return 0
 
