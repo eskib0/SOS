@@ -795,12 +795,20 @@ cat > "$ROOTFS/etc/sysconfig/createfiles" << 'EOF'
 /tmp/.X11-unix dir 1777 root root
 EOF
 
-# Regla udev para permisos de /dev/dri/card* y /dev/fb* para grupo video
+# Regla udev para permisos de /dev/dri/card* y /dev/fb* para grupo video + auto-conmutación de antenas Wi-Fi USB ZeroCD
 mkdir -p "$ROOTFS/etc/udev/rules.d"
 cat > "$ROOTFS/etc/udev/rules.d/50-sos-permissions.rules" << 'EOF'
 SUBSYSTEM=="drm", KERNEL=="card*|renderD*|controlD*", GROUP="video", MODE="0660"
 SUBSYSTEM=="graphics", KERNEL=="fb*", GROUP="video", MODE="0660"
 EOF
+cat > "$ROOTFS/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
+EOF
+
+# Desbloquear RFKILL (incluyendo el falso hard-block de ideapad_laptop en Lenovo B590) antes de arrancar NetworkManager
+if [ -f "$ROOTFS/etc/rc.d/init.d/networkmanager" ] && ! grep -q "wifi-recover" "$ROOTFS/etc/rc.d/init.d/networkmanager"; then
+    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' "$ROOTFS/etc/rc.d/init.d/networkmanager" || true
+fi
 
 # Instalar soporte de teclado español (loadkeys + es.kmap.gz) y fuente grande TTY (sos-big.psf.gz)
 for kbin in loadkeys setfont kbd_mode openvt dumpkeys; do

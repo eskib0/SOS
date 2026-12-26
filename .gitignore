@@ -17,3 +17,4 @@ dist/
 *.img
 *.gguf
 sos-iso/generic-libs/
+sos-iso/kernel-pack/

@@ -1,42 +1,141 @@
 # ============================================================
-# sos-universal.fragment — Drivers universales para SOS (v2)
-# Actualizado: 2026-12-13 · Verificado contra config-sos-6.16.1
+# sos-universal.fragment — Drivers universales para SOS (v3)
+# Actualizado: 2026-12-26 · Verificado contra Linux 6.16.1
 #
-# OBJETIVO: que el kernel de SOS arranque y funcione en cualquier
-# PC x86_64 (torres viejas de 4 núcleos, portátiles Lenovo
-# ThinkPad/IdeaPad, HP, VMs), sin exigir CPU moderna.
-# Todo como módulo (=m) salvo booleanos/IKCONFIG, para no inflar
-# la imagen del kernel.
-#
-# APLICAR (desde el árbol de fuentes del kernel de SOS):
-#   scripts/kconfig/merge_config.sh .config sos-universal.fragment.txt
-#   make -j$(nproc)
-#
-# NOTA: Ejecutar merge_config.sh SIN -m para que ejecute olddefconfig
-#       y avise si alguna opción no entra por dependencias.
-#       Recuerda incluir los blobs necesarios en /lib/firmware
-#       (radeon, b43, brcm, rtlwifi, iwlwifi, etc.).
+# OBJETIVO: que el kernel de SOS arranque y detecte Wi-Fi PCIe
+# interno + antenas Wi-Fi USB externas, Ethernet, gráficos y
+# almacenamiento en cualquier PC/portátil x86_64 (incluidos
+# Lenovo B590/ThinkPad/IdeaPad/LOQ, HP, Asus y VMs), sin exigir
+# instrucciones AVX/BMI modernas.
 # ============================================================
 
 # --- Gráficos: GPUs AMD/ATI antiguas (series R5/R6/HD, pre-GCN) ---
 CONFIG_DRM_RADEON=m
 
 # --- Gráficos: entornos virtualizados (QEMU, VirtualBox, VMware) ---
-# (CONFIG_DRM_VIRTIO_GPU=y y CONFIG_DRM_SIMPLEDRM=y ya están activos)
 CONFIG_DRM_QXL=m
 CONFIG_DRM_BOCHS=m
 CONFIG_DRM_VMWGFX=m
 
-# --- Wi-Fi: Broadcom y Realtek (portátiles antiguos y USB dongles) ---
+# --- Wi-Fi Broadcom (portátiles antiguos y USB/PCIe) ---
 CONFIG_B43=m
+CONFIG_B43LEGACY=m
 CONFIG_BRCMSMAC=m
 CONFIG_BRCMFMAC=m
 CONFIG_BRCMFMAC_PCIE=y
 CONFIG_BRCMFMAC_USB=y
-CONFIG_RTL8187=m
-CONFIG_RTL8XXXU=m
 
-# --- Ethernet: Atheros, Intel y adaptadores USB / tethering móvil ---
+# --- Wi-Fi Intel (Centrino clásicos + modernos DVM/MVM) ---
+CONFIG_IWLEGACY=m
+CONFIG_IWL3945=m
+CONFIG_IWL4965=m
+CONFIG_IWLWIFI=m
+CONFIG_IWLDVM=m
+CONFIG_IWLMVM=m
+
+# --- Wi-Fi Atheros / Qualcomm (PCIe + antenas USB AR9271/AR7010/QCA) ---
+CONFIG_ATH5K=m
+CONFIG_ATH9K=m
+CONFIG_ATH9K_HTC=m
+CONFIG_CARL9170=m
+CONFIG_ATH6KL=m
+CONFIG_ATH6KL_USB=m
+CONFIG_ATH10K=m
+CONFIG_ATH10K_PCI=m
+CONFIG_ATH10K_USB=m
+CONFIG_ATH11K=m
+CONFIG_ATH11K_PCI=m
+
+# --- Wi-Fi Realtek clásico (rtlwifi PCIe Lenovo B590 + rtl8xxxu USB completo) ---
+CONFIG_RTL8187=m
+CONFIG_RTL_CARDS=m
+CONFIG_RTL8192CE=m
+CONFIG_RTL8192SE=m
+CONFIG_RTL8192DE=m
+CONFIG_RTL8723AE=m
+CONFIG_RTL8723BE=m
+CONFIG_RTL8188EE=m
+CONFIG_RTL8192EE=m
+CONFIG_RTL8821AE=m
+CONFIG_RTL8192CU=m
+CONFIG_RTL8192DU=m
+CONFIG_RTL8XXXU=m
+CONFIG_RTL8XXXU_UNTESTED=y
+
+# --- Wi-Fi Realtek moderno rtw88 (TODAS las antenas USB AC600/AC1200/AC1300/N150 y PCIe) ---
+CONFIG_RTW88=m
+CONFIG_RTW88_8822BE=m
+CONFIG_RTW88_8822BS=m
+CONFIG_RTW88_8822BU=m
+CONFIG_RTW88_8822CE=m
+CONFIG_RTW88_8822CS=m
+CONFIG_RTW88_8822CU=m
+CONFIG_RTW88_8723DE=m
+CONFIG_RTW88_8723DS=m
+CONFIG_RTW88_8723CS=m
+CONFIG_RTW88_8723DU=m
+CONFIG_RTW88_8821CE=m
+CONFIG_RTW88_8821CS=m
+CONFIG_RTW88_8821CU=m
+CONFIG_RTW88_8821AU=m
+CONFIG_RTW88_8812AU=m
+CONFIG_RTW88_8814AE=m
+CONFIG_RTW88_8814AU=m
+
+# --- Wi-Fi Realtek Wi-Fi 6 / 6E / 7 rtw89 (portátiles modernos Lenovo/HP/Asus) ---
+CONFIG_RTW89=m
+CONFIG_RTW89_8851BE=m
+CONFIG_RTW89_8852AE=m
+CONFIG_RTW89_8852BE=m
+CONFIG_RTW89_8852BTE=m
+CONFIG_RTW89_8852CE=m
+CONFIG_RTW89_8922AE=m
+
+# --- Wi-Fi MediaTek mt76 (nano-antenas USB MT7601U, MT7610U, MT7612U, MT7663U, MT7921U, MT7925U + PCIe) ---
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_MT7601U=m
+CONFIG_MT76_CORE=m
+CONFIG_MT76x0U=m
+CONFIG_MT76x0E=m
+CONFIG_MT76x2E=m
+CONFIG_MT76x2U=m
+CONFIG_MT7603E=m
+CONFIG_MT7615E=m
+CONFIG_MT7663U=m
+CONFIG_MT7663S=m
+CONFIG_MT7915E=m
+CONFIG_MT7921E=m
+CONFIG_MT7921S=m
+CONFIG_MT7921U=m
+CONFIG_MT7925E=m
+CONFIG_MT7925U=m
+
+# --- Wi-Fi Ralink rt2x00 (antenas USB RT3070/RT3370/RT3572/RT5370/RT5572/RT73 y PCIe) ---
+CONFIG_WLAN_VENDOR_RALINK=y
+CONFIG_RT2X00=m
+CONFIG_RT2400PCI=m
+CONFIG_RT2500PCI=m
+CONFIG_RT61PCI=m
+CONFIG_RT2800PCI=m
+CONFIG_RT2800PCI_RT33XX=y
+CONFIG_RT2800PCI_RT35XX=y
+CONFIG_RT2800PCI_RT53XX=y
+CONFIG_RT2800PCI_RT3290=y
+CONFIG_RT2500USB=m
+CONFIG_RT73USB=m
+CONFIG_RT2800USB=m
+CONFIG_RT2800USB_RT33XX=y
+CONFIG_RT2800USB_RT35XX=y
+CONFIG_RT2800USB_RT3573=y
+CONFIG_RT2800USB_RT53XX=y
+CONFIG_RT2800USB_RT55XX=y
+CONFIG_RT2800USB_UNKNOWN=y
+
+# --- Wi-Fi USB ZyDAS ---
+CONFIG_WLAN_VENDOR_ZYDAS=y
+CONFIG_ZD1211RW=m
+
+# --- Ethernet: Atheros, Intel, Realtek y adaptadores USB / tethering móvil ---
 CONFIG_ATL1=m
 CONFIG_ATL2=m
 CONFIG_ATL1E=m
@@ -47,6 +146,7 @@ CONFIG_IGC=m
 CONFIG_USB_RTL8152=m
 CONFIG_USB_USBNET=m
 CONFIG_USB_NET_CDCETHER=m
+CONFIG_USB_NET_CDC_NCM=m
 CONFIG_USB_NET_RNDIS_HOST=m
 
 # --- Portátiles Lenovo (ThinkPad + IdeaPad) y touchpads ---
@@ -77,6 +177,6 @@ CONFIG_MMC_REALTEK_PCI=m
 CONFIG_EXFAT_FS=m
 CONFIG_NTFS3_FS=m
 
-# --- Diagnóstico: config embebida en el kernel (ya activa, asegurada) ---
+# --- Diagnóstico: config embebida en el kernel ---
 CONFIG_IKCONFIG=y
 CONFIG_IKCONFIG_PROC=y

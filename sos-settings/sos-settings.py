@@ -429,10 +429,22 @@ class NetworkPanel(BasePanel):
         self.btn_wifi_scan.get_style_context().add_class("suggested-action")
         self.btn_wifi_scan.connect("clicked", lambda *_: self.scan_wifi(rescan=True))
         wifi_bar.pack_start(self.btn_wifi_scan, False, False, 0)
+
+        self.btn_wifi_recover = Gtk.Button(label="Desbloquear / Detectar hardware Wi-Fi")
+        self.btn_wifi_recover.connect("clicked", self.on_wifi_recover_clicked)
+        wifi_bar.pack_start(self.btn_wifi_recover, False, False, 0)
         card_wifi.pack_start(wifi_bar, False, False, 2)
 
         self.wifi_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         card_wifi.pack_start(self.wifi_box, False, False, 4)
+
+        self.wifi_hw_lbl = Gtk.Label(label="")
+        self.wifi_hw_lbl.set_xalign(0)
+        self.wifi_hw_lbl.set_line_wrap(True)
+        self.wifi_hw_lbl.set_max_width_chars(68)
+        self.wifi_hw_lbl.set_selectable(True)
+        self.wifi_hw_lbl.get_style_context().add_class("sos-mono")
+        card_wifi.pack_start(self.wifi_hw_lbl, False, False, 2)
         self.body.pack_start(card_wifi, False, False, 0)
 
         card_iface = make_card("Interfaces de red")
@@ -519,6 +531,95 @@ class NetworkPanel(BasePanel):
 
         self.scan_wifi(rescan=False)
 
+    def _probe_wireless_hardware(self) -> list[str]:
+        """Inspecciona buses PCIe, USB y RFKILL desde /sys sin depender de lspci/lsusb."""
+        notes = []
+        # 1. PCIe Network Controllers (clase 0x0280xx = Wireless, o subclases 0x02xxxx sin driver)
+        pci_root = Path("/sys/bus/pci/devices")
+        if pci_root.is_dir():
+            for dev in sorted(pci_root.iterdir()):
+                try:
+                    cls_hex = (dev / "class").read_text(encoding="utf-8").strip().lower()
+                    if not cls_hex.startswith("0x0280"):
+                        continue
+                    vid = (dev / "vendor").read_text(encoding="utf-8").strip().lower().replace("0x", "")
+                    did = (dev / "device").read_text(encoding="utf-8").strip().lower().replace("0x", "")
+                    drv = (dev / "driver").resolve().name if (dev / "driver").exists() else "SIN DRIVER"
+                    hint = ""
+                    if f"{vid}:{did}" == "14e4:4365":
+                        hint = " [Broadcom BCM43142: chip propietario sin driver libre en mainline]"
+                    elif drv == "SIN DRIVER":
+                        hint = " [actualiza el paquete de módulos Wi-Fi del kernel SOS]"
+                    notes.append(f"PCIe Wi-Fi [{vid}:{did}] ({dev.name}) -> driver: {drv}{hint}")
+                except OSError:
+                    pass
+
+        # 2. USB Wi-Fi / ZeroCD adapters
+        usb_wifi_vendors = {"0bda", "0e8d", "148f", "2357", "0cf3", "0b05", "2001", "7392", "a69c", "13b1", "0846"}
+        usb_root = Path("/sys/bus/usb/devices")
+        if usb_root.is_dir():
+            for udev in sorted(usb_root.iterdir()):
+                vid_f = udev / "idVendor"
+                pid_f = udev / "idProduct"
+                if not (vid_f.is_file() and pid_f.is_file()):
+                    continue
+                try:
+                    vid = vid_f.read_text(encoding="utf-8").strip().lower()
+                    pid = pid_f.read_text(encoding="utf-8").strip().lower()
+                    prod = (udev / "product").read_text(encoding="utf-8", errors="replace").strip() if (udev / "product").is_file() else ""
+                    prod_l = prod.lower()
+                    is_wlan_kw = any(k in prod_l for k in ("wlan", "802.11", "wireless", "wifi", "wi-fi", "nic"))
+                    if vid not in usb_wifi_vendors and not is_wlan_kw:
+                        continue
+                    if any(k in prod_l for k in ("camera", "webcam", "audio", "mouse", "keyboard", "card reader", "hub")):
+                        continue
+                    ifaces_drvs = []
+                    for sub in sorted(usb_root.glob(f"{udev.name}:*")):
+                        if (sub / "driver").exists():
+                            ifaces_drvs.append((sub / "driver").resolve().name)
+                    drv_str = ",".join(sorted(set(ifaces_drvs))) if ifaces_drvs else "SIN DRIVER"
+                    extra = " [Modo CD-ROM ZeroCD: pulsa Desbloquear]" if drv_str == "usb-storage" else ""
+                    notes.append(f"USB [{vid}:{pid}] {prod or 'Adaptador USB'} -> driver: {drv_str}{extra}")
+                except OSError:
+                    pass
+
+        # 3. Estado RFKILL
+        rfk_root = Path("/sys/class/rfkill")
+        if rfk_root.is_dir():
+            for rf in sorted(rfk_root.glob("rfkill*")):
+                try:
+                    rt = (rf / "type").read_text(encoding="utf-8").strip()
+                    if rt not in ("wlan", "wifi"):
+                        continue
+                    rn = (rf / "name").read_text(encoding="utf-8").strip()
+                    rs = (rf / "soft").read_text(encoding="utf-8").strip()
+                    rh = (rf / "hard").read_text(encoding="utf-8").strip()
+                    if rs == "1" or rh == "1":
+                        notes.append(f"RFKILL {rn}: bloqueado (soft={rs}, hard={rh}) -> pulsa «Desbloquear / Detectar hardware Wi-Fi»")
+                except OSError:
+                    pass
+        return notes
+
+    def on_wifi_recover_clicked(self, _btn):
+        self.btn_wifi_recover.set_sensitive(False)
+        self.win.notify("Desbloqueando RFKILL, conmutando USB Wi-Fi y recargando interfaces...", "info")
+        import threading
+
+        def work():
+            run_cmd(["sudo", "-n", "/usr/local/bin/sos-power-helper", "wifi-recover"], timeout=15)
+            run_cmd(["nmcli", "radio", "wifi", "on"], timeout=6)
+            import time
+            time.sleep(1.2)
+            GLib.idle_add(self._after_wifi_recover)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_wifi_recover(self):
+        self.btn_wifi_recover.set_sensitive(True)
+        self.refresh()
+        self.scan_wifi(rescan=True)
+        return False
+
     def scan_wifi(self, rescan=False):
         if not shutil.which("nmcli"):
             self.wifi_state_lbl.set_text("nmcli no disponible")
@@ -537,6 +638,8 @@ class NetworkPanel(BasePanel):
         import threading
 
         def work():
+            if rescan:
+                run_cmd(["sudo", "-n", "/usr/local/bin/sos-power-helper", "wifi-recover"], timeout=12)
             ok_rad, out_rad, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=5)
             radio_on = ok_rad and out_rad.strip().lower() == "enabled"
 
@@ -547,6 +650,19 @@ class NetworkPanel(BasePanel):
                     parts = self._split_nmcli_escaped(ln)
                     if len(parts) >= 4 and parts[1] == "wifi":
                         wifi_devs.append((parts[0], parts[2], parts[3]))
+
+            # Si no aparece ningún dispositivo Wi-Fi todavía, intentar un auto-desbloqueo silencioso una vez
+            if not wifi_devs and not getattr(self, "_auto_recovered_once", False):
+                self._auto_recovered_once = True
+                run_cmd(["sudo", "-n", "/usr/local/bin/sos-power-helper", "wifi-recover"], timeout=12)
+                ok_rad, out_rad, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=5)
+                radio_on = ok_rad and out_rad.strip().lower() == "enabled"
+                ok_dev, out_dev, _ = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"], timeout=5)
+                if ok_dev and out_dev:
+                    for ln in out_dev.splitlines():
+                        parts = self._split_nmcli_escaped(ln)
+                        if len(parts) >= 4 and parts[1] == "wifi":
+                            wifi_devs.append((parts[0], parts[2], parts[3]))
 
             networks = []
             if radio_on and wifi_devs:
@@ -636,6 +752,17 @@ class NetworkPanel(BasePanel):
                     ctrl.pack_start(btn_conn, False, False, 0)
                 self.wifi_box.pack_start(make_setting_row(ssid, desc, ctrl), False, False, 0)
 
+        hw_notes = self._probe_wireless_hardware()
+        if not wifi_devs and hw_notes:
+            self.wifi_hw_lbl.set_text("Diagnóstico de hardware detectado:\n• " + "\n• ".join(hw_notes))
+            self.wifi_hw_lbl.show()
+        elif any("RFKILL" in n for n in hw_notes):
+            self.wifi_hw_lbl.set_text("Aviso de radio:\n• " + "\n• ".join(hw_notes))
+            self.wifi_hw_lbl.show()
+        else:
+            self.wifi_hw_lbl.set_text("")
+            self.wifi_hw_lbl.hide()
+
         self.wifi_box.show_all()
         return False
 
@@ -643,6 +770,8 @@ class NetworkPanel(BasePanel):
         if self._loading_wifi or not shutil.which("nmcli"):
             return
         state = "on" if switch.get_active() else "off"
+        if state == "on":
+            run_cmd(["sudo", "-n", "/usr/local/bin/sos-power-helper", "wifi-recover"], timeout=10)
         ok, _, err = run_cmd(["nmcli", "radio", "wifi", state], timeout=8)
         if not ok:
             self.win.notify(f"Error cambiando estado Wi-Fi: {err}", "warning")
@@ -2630,13 +2759,23 @@ class DisplayPanel(BasePanel):
         "1024x768",
     ]
 
+    # Perfiles de escalado vectorial nativo (DPI + cursor + barra XFCE), 100% compatibles con KMS y Framebuffer (cero pantalla negra)
+    SCALE_PROFILES = [
+        ("100", "100% (Normal · 96 DPI)", 96, 24, 44, 26),
+        ("115", "115% (110 DPI)", 110, 28, 48, 28),
+        ("125", "125% (120 DPI)", 120, 30, 52, 30),
+        ("150", "150% (144 DPI)", 144, 36, 56, 34),
+        ("175", "175% (168 DPI)", 168, 42, 62, 38),
+        ("200", "200% (HiDPI · 192 DPI)", 192, 48, 68, 42),
+    ]
+
     def build(self):
         self.fb_warn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.fb_warn_box.get_style_context().add_class("sos-warn-box")
         self.fb_warn_lbl = Gtk.Label(
-            label="Modo Framebuffer seguro (nomodeset / simpledrm) detectado: el sistema arrancó con una única "
-                  "resolución fija heredada de GRUB. Cambia la resolución de arranque abajo o conmuta a Modo KMS Nativo "
-                  "en el sistema instalado para desbloquear todas las resoluciones del monitor."
+            label="Modo Framebuffer seguro (nomodeset / simpledrm) detectado: la resolución física viene fijada por GRUB, "
+                  "pero la Escala de interfaz (125% / 150% / 200%) funciona al instante sin cortar la señal de vídeo. "
+                  "Para cambiar de resolución en vivo o usar salida HDMI/VGA externa, activa abajo el Modo KMS Nativo."
         )
         self.fb_warn_lbl.set_xalign(0)
         self.fb_warn_lbl.set_line_wrap(True)
@@ -2658,21 +2797,31 @@ class DisplayPanel(BasePanel):
         for rid, rname in [("normal", "Horizontal (Normal)"), ("left", "Vertical izquierda"), ("right", "Vertical derecha"), ("inverted", "Invertida")]:
             self.rot_combo.append(rid, rname)
         self.rot_combo.set_active_id("normal")
-        card.pack_start(make_setting_row("Orientación", "Rotación del monitor", self.rot_combo), False, False, 0)
+        card.pack_start(make_setting_row("Orientación", "Rotación del monitor (requiere Modo KMS)", self.rot_combo), False, False, 0)
 
         self.scale_combo = Gtk.ComboBoxText()
-        for sid, sname in [("1x1", "100% (Normal)"), ("0.8x0.8", "125%"), ("0.67x0.67", "150%")]:
+        for sid, sname, _dpi, _cur, _ph, _isz in self.SCALE_PROFILES:
             self.scale_combo.append(sid, sname)
-        self.scale_combo.set_active_id("1x1")
-        card.pack_start(make_setting_row("Escala", "Aumenta el tamaño de elementos en pantalla", self.scale_combo), False, False, 0)
+        self.scale_combo.set_active_id(self._detect_current_scale_id())
+        card.pack_start(
+            make_setting_row(
+                "Escala de interfaz",
+                "Amplía textos, controles, iconos, cursor y barra con nitidez nativa (sin pantalla negra)",
+                self.scale_combo,
+            ),
+            False, False, 0,
+        )
 
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_apply = Gtk.Button(label="Aplicar cambios")
         btn_apply.get_style_context().add_class("suggested-action")
         btn_apply.connect("clicked", self.on_apply)
+        btn_reset_scale = Gtk.Button(label="Restablecer 100%")
+        btn_reset_scale.connect("clicked", self.on_reset_scale)
         btn_ref = Gtk.Button(label="Detectar pantallas")
         btn_ref.connect("clicked", lambda *_: self.refresh())
         btn_box.pack_end(btn_apply, False, False, 0)
+        btn_box.pack_end(btn_reset_scale, False, False, 0)
         btn_box.pack_end(btn_ref, False, False, 0)
         card.pack_start(btn_box, False, False, 6)
 
@@ -2751,23 +2900,68 @@ class DisplayPanel(BasePanel):
         except OSError:
             pass
 
+    def _detect_current_scale_id(self) -> str:
+        raw = xfconf_get("xsettings", "/Xft/DPI", "96").strip()
+        try:
+            cur_dpi = int(raw)
+        except ValueError:
+            cur_dpi = 96
+        if cur_dpi <= 0:
+            return "100"
+        best_id = "100"
+        best_diff = 9999
+        for sid, _label, dpi, _cur, _ph, _isz in self.SCALE_PROFILES:
+            diff = abs(cur_dpi - dpi)
+            if diff < best_diff:
+                best_diff = diff
+                best_id = sid
+        return best_id
+
+    def _apply_ui_scale_profile(self, scale_id: str) -> tuple[int, str]:
+        prof = next((p for p in self.SCALE_PROFILES if p[0] == scale_id), self.SCALE_PROFILES[0])
+        sid, label, dpi, cursor_sz, panel_h, icon_sz = prof
+        xfconf_set("xsettings", "/Gdk/WindowScalingFactor", "1", "int")
+        xfconf_set("xsettings", "/Xft/DPI", str(dpi), "int")
+        xfconf_set("xsettings", "/Gtk/CursorThemeSize", str(cursor_sz), "int")
+        xfconf_set("xfce4-panel", "/panels/panel-1/size", str(panel_h), "int")
+        xfconf_set("xfce4-panel", "/panels/panel-1/icon-size", str(icon_sz), "int")
+
+        # Sincronizar Xft.dpi en Xresources para utilidades X11 puras
+        xres = Path.home() / ".Xresources"
+        try:
+            existing = xres.read_text(encoding="utf-8", errors="replace").splitlines() if xres.exists() else []
+            filtered = [ln for ln in existing if not ln.strip().startswith("Xft.dpi:")]
+            filtered.append(f"Xft.dpi: {dpi}")
+            xres.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+            if shutil.which("xrdb"):
+                run_cmd(["xrdb", "-merge", str(xres)], timeout=5)
+        except OSError:
+            pass
+        return dpi, label
+
     def refresh(self):
         self.outputs = {}
+        self.active_modes = {}
+        self.active_rotations = {}
         self.output_combo.remove_all()
         ok, out, _ = run_cmd(["xrandr", "--query"])
         if ok and out:
             current = None
             for line in out.splitlines():
-                m = re.match(r"^(\S+)\s+connected", line)
+                m = re.match(r"^(\S+)\s+connected\s+(?:primary\s+)?(?:\d+x\d+\+\d+\+\d+\s+)?(left|right|inverted)?", line)
                 if m:
                     current = m.group(1)
                     self.outputs[current] = []
+                    self.active_rotations[current] = m.group(2) or "normal"
                 elif current and line.startswith("   "):
-                    mode_m = re.match(r"^\s+(\d+x\d+)", line)
-                    if mode_m:
-                        res = mode_m.group(1)
+                    mode_m = re.match(r"^\s+(\d+x\d+)\s+.*?\*", line)
+                    any_m = re.match(r"^\s+(\d+x\d+)", line)
+                    if any_m:
+                        res = any_m.group(1)
                         if res not in self.outputs[current]:
                             self.outputs[current].append(res)
+                        if mode_m:
+                            self.active_modes[current] = res
                 elif not line.startswith(" "):
                     current = None
 
@@ -2776,7 +2970,10 @@ class DisplayPanel(BasePanel):
             if self.outputs:
                 self.output_combo.set_active(0)
 
+        self.scale_combo.set_active_id(self._detect_current_scale_id())
+
         is_fb = self._is_framebuffer_mode()
+        self.rot_combo.set_sensitive(not is_fb)
         if is_fb:
             for ch in self.fb_warn_box.get_children():
                 ch.show_all()
@@ -2799,24 +2996,102 @@ class DisplayPanel(BasePanel):
         out_name = self.output_combo.get_active_id()
         if not out_name:
             return
-        for res in self.outputs.get(out_name, []):
+        modes = self.outputs.get(out_name, [])
+        for res in modes:
             self.mode_combo.append(res, res)
-        if self.outputs.get(out_name):
+        cur_m = self.active_modes.get(out_name)
+        if cur_m and cur_m in modes:
+            self.mode_combo.set_active_id(cur_m)
+        elif modes:
             self.mode_combo.set_active(0)
+        self.rot_combo.set_active_id(self.active_rotations.get(out_name, "normal"))
+
+    def on_reset_scale(self, _btn):
+        self.scale_combo.set_active_id("100")
+        self._apply_ui_scale_profile("100")
+        out_name = self.output_combo.get_active_id()
+        if out_name and not self._is_framebuffer_mode():
+            run_cmd(["xrandr", "--output", out_name, "--scale", "1x1"], timeout=6)
+        self.win.notify("Escala de pantalla restablecida al 100% (96 DPI).", "info")
+
+    def _confirm_display_mode_or_revert(self, out_name: str, prev_mode: str, prev_rot: str):
+        remaining = [15]
+        dlg = Gtk.MessageDialog(
+            transient_for=self.win,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text="¿Se ve correctamente la pantalla?",
+        )
+        dlg.format_secondary_text(
+            f"Se restaurará la configuración anterior ({prev_mode}) automáticamente en {remaining[0]} segundos."
+        )
+        dlg.add_button("Revertir ahora", Gtk.ResponseType.CANCEL)
+        btn_keep = dlg.add_button("Mantener cambios", Gtk.ResponseType.OK)
+        btn_keep.get_style_context().add_class("suggested-action")
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+
+        def tick():
+            remaining[0] -= 1
+            if remaining[0] <= 0:
+                dlg.response(Gtk.ResponseType.CANCEL)
+                return False
+            dlg.format_secondary_text(
+                f"Se restaurará la configuración anterior ({prev_mode}) automáticamente en {remaining[0]} segundos."
+            )
+            return True
+
+        timer_id = GLib.timeout_add_seconds(1, tick)
+        resp = dlg.run()
+        GLib.source_remove(timer_id)
+        dlg.destroy()
+
+        if resp != Gtk.ResponseType.OK:
+            run_cmd(["xrandr", "--output", out_name, "--mode", prev_mode, "--rotate", prev_rot, "--scale", "1x1"], timeout=8)
+            self.refresh()
+            self.win.notify(f"Configuración de vídeo revertida a {prev_mode}.", "info")
+            return False
+        return True
 
     def on_apply(self, _btn):
         out_name = self.output_combo.get_active_id()
         mode = self.mode_combo.get_active_id()
         rot = self.rot_combo.get_active_id() or "normal"
-        scale = self.scale_combo.get_active_id() or "1x1"
+        scale_id = self.scale_combo.get_active_id() or "100"
+
+        # 1. Aplicar siempre la escala nativa por DPI / panel (nunca usa xrandr --scale < 1 que deja la pantalla negra)
+        dpi, scale_label = self._apply_ui_scale_profile(scale_id)
+
         if not out_name or not mode:
-            self.win.notify("No se detectó monitor o resolución válida.", "warning")
+            self.win.notify(f"Escala aplicada: {scale_label}.", "info")
             return
-        ok, _, err = run_cmd(["xrandr", "--output", out_name, "--mode", mode, "--rotate", rot, "--scale", scale])
-        if ok:
-            self.win.notify(f"Pantalla {out_name} ajustada a {mode}.", "info")
-        else:
-            self.win.notify(f"Error al aplicar xrandr: {err}", "error")
+
+        is_fb = self._is_framebuffer_mode()
+        prev_mode = self.active_modes.get(out_name, mode)
+        prev_rot = self.active_rotations.get(out_name, "normal")
+        mode_or_rot_changed = (mode != prev_mode) or (rot != prev_rot)
+
+        # 2. En Framebuffer (nomodeset) o si solo cambió la escala, no reconfigurar el CRTC de vídeo
+        if is_fb or not mode_or_rot_changed:
+            if is_fb and rot != "normal":
+                self.rot_combo.set_active_id("normal")
+                self.win.notify(
+                    f"Escala {scale_label} aplicada. Para rotar la pantalla activa abajo el Modo KMS Nativo.",
+                    "info",
+                )
+            else:
+                self.win.notify(f"Escala aplicada con nitidez nativa: {scale_label}.", "info")
+            return
+
+        # 3. En KMS, si cambió resolución u orientación, usar siempre --scale 1x1 y diálogo anti-pantalla-negra de 15 s
+        ok, _, err = run_cmd(["xrandr", "--output", out_name, "--mode", mode, "--rotate", rot, "--scale", "1x1"], timeout=8)
+        if not ok:
+            self.win.notify(f"Error al cambiar modo de vídeo: {err}", "error")
+            return
+        if self._confirm_display_mode_or_revert(out_name, prev_mode, prev_rot):
+            self.active_modes[out_name] = mode
+            self.active_rotations[out_name] = rot
+            self.win.notify(f"Pantalla {out_name}: {mode} · Escala {scale_label}.", "info")
 
     def on_switch_kms(self, _btn):
         self.grub_mode_combo.set_active_id("kms")

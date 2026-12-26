@@ -254,6 +254,36 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
             if os.geteuid() != 0:
                 self.assertFalse(chk(marker_path=marker, squash_ro=fake_ro))
 
+    def test_13_display_scaling_avoids_xrandr_sub1_black_screen_and_wifi_fragment_complete(self):
+        settings_src = (REPO_ROOT / "sos-settings" / "sos-settings.py").read_text(encoding="utf-8")
+        # Nunca debe usarse xrandr --scale 0.8x0.8 / 0.67x0.67 que provoca pantalla negra en Framebuffer/Intel KMS
+        self.assertNotIn("0.8x0.8", settings_src)
+        self.assertNotIn("0.67x0.67", settings_src)
+        self.assertIn("SCALE_PROFILES", settings_src)
+        self.assertIn("_confirm_display_mode_or_revert", settings_src)
+
+        # Verificar recuperación RFKILL Lenovo + ZeroCD USB en sos-power-helper
+        self.assertIn(("0bda", "1a2b"), self.sos_power_helper.USB_WIFI_ZEROCD_IDS)
+        self.assertTrue(callable(self.sos_power_helper.recover_wifi))
+
+        # Verificar que el fragmento universal del kernel incluye los drivers Wi-Fi PCIe + USB clave
+        frag = (REPO_ROOT / "kernel" / "sos-universal.fragment.txt").read_text(encoding="utf-8")
+        for sym in (
+            "CONFIG_RTL8192CE=m",
+            "CONFIG_RTL8188EE=m",
+            "CONFIG_RTL8723BE=m",
+            "CONFIG_RTL8XXXU_UNTESTED=y",
+            "CONFIG_RTW88_8822BU=m",
+            "CONFIG_RTW88_8821CU=m",
+            "CONFIG_RTW88_8812AU=m",
+            "CONFIG_MT7601U=m",
+            "CONFIG_MT76x2U=m",
+            "CONFIG_MT7921U=m",
+            "CONFIG_RT2800USB=m",
+            "CONFIG_ATH9K_HTC=m",
+        ):
+            self.assertIn(sym, frag, f"Falta driver Wi-Fi esencial en sos-universal.fragment.txt: {sym}")
+
 
 if __name__ == "__main__":
     unittest.main()

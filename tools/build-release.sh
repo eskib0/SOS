@@ -100,6 +100,24 @@ if [ -d "$REPO_ROOT/sos-iso/generic-libs" ]; then
     done
 fi
 
+# 5B. Pack opcional de kernel y módulos Wi-Fi universales (sos-iso/kernel-pack, generado por tools/build-kernel-wifi-pack.sh)
+if [ -f "$REPO_ROOT/sos-iso/kernel-pack/boot/vmlinuz-sos" ] && [ -d "$REPO_ROOT/sos-iso/kernel-pack/usr/lib/modules" ]; then
+    echo "  -> Incluyendo kernel y módulos Wi-Fi universales desde sos-iso/kernel-pack..."
+    mkdir -p "$ROOT_OUT/boot" "$ROOT_OUT/usr/lib/modules"
+    install -m 644 "$REPO_ROOT/sos-iso/kernel-pack/boot/vmlinuz-sos" "$ROOT_OUT/boot/vmlinuz-sos"
+    cp -a "$REPO_ROOT/sos-iso/kernel-pack/usr/lib/modules/"* "$ROOT_OUT/usr/lib/modules/"
+    if [ -d "$REPO_ROOT/sos-iso/kernel-pack/usr/lib/firmware" ]; then
+        mkdir -p "$ROOT_OUT/usr/lib/firmware"
+        cp -a "$REPO_ROOT/sos-iso/kernel-pack/usr/lib/firmware/"* "$ROOT_OUT/usr/lib/firmware/"
+    fi
+fi
+
+# 5C. Regla udev para conmutación automática de antenas Wi-Fi USB ZeroCD
+mkdir -p "$ROOT_OUT/etc/udev/rules.d"
+cat > "$ROOT_OUT/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
+EOF
+
 # 6. Iconos, lanzadores .desktop y asociaciones MIME por defecto para Thunar
 ICONS_SRC="$REPO_ROOT/sos-settings/assets/icons"
 if [ -d "$ICONS_SRC" ]; then
@@ -239,6 +257,18 @@ if [ ! -f /etc/ld.so.conf.d/debian-multiarch.conf ]; then
     printf "/usr/lib/x86_64-linux-gnu\n/usr/local/lib/x86_64-linux-gnu\n" > /etc/ld.so.conf.d/debian-multiarch.conf
 fi
 command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+
+# Regenerar índices de módulos si la actualización incluyó nuevos drivers Wi-Fi del kernel
+if [ -d /usr/lib/modules/6.16.1 ] && command -v depmod >/dev/null 2>&1; then
+    depmod -a 6.16.1 2>/dev/null || true
+fi
+command -v udevadm >/dev/null 2>&1 && udevadm control --reload-rules 2>/dev/null || true
+
+# Asegurar auto-desbloqueo RFKILL / USB Wi-Fi ZeroCD al arrancar NetworkManager y aplicarlo en caliente ahora
+if [ -f /etc/rc.d/init.d/networkmanager ] && ! grep -q "wifi-recover" /etc/rc.d/init.d/networkmanager; then
+    sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' /etc/rc.d/init.d/networkmanager 2>/dev/null || true
+fi
+[ -x /usr/local/bin/sos-power-helper ] && /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true
 
 # Anclar las nuevas utilidades en panel.json de los usuarios existentes sin borrar su personalización
 python3 - << 'PY' 2>/dev/null || true

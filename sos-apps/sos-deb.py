@@ -403,6 +403,20 @@ def install_deb_root(deb_path: Path, emit_log) -> int:
             if shutil.which("ldconfig"):
                 subprocess.run(["ldconfig"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+            # Si el paquete instaló módulos del kernel (.ko) o reglas udev, actualizar índices y recargar hardware
+            touched_kvers = {
+                Path(f).parts[4]
+                for f in installed_files
+                if f.startswith("/usr/lib/modules/") and len(Path(f).parts) >= 6
+            }
+            if touched_kvers and shutil.which("depmod"):
+                for kv in sorted(touched_kvers):
+                    subprocess.run(["depmod", "-a", kv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if any(f.startswith("/etc/udev/rules.d/") for f in installed_files) and shutil.which("udevadm"):
+                subprocess.run(["udevadm", "control", "--reload-rules"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if (touched_kvers or "/usr/local/bin/sos-power-helper" in installed_files) and Path("/usr/local/bin/sos-power-helper").is_file():
+                subprocess.run(["/usr/local/bin/sos-power-helper", "wifi-recover"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
             # Actualizar iconos y menú XFCE
             if shutil.which("gtk-update-icon-cache"):
                 subprocess.run(["gtk-update-icon-cache", "-f", "-t", "/usr/share/icons/hicolor"],
