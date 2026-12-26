@@ -117,6 +117,23 @@ mkdir -p "$ROOT_OUT/etc/udev/rules.d"
 cat > "$ROOT_OUT/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
 ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
 EOF
+cat > "$ROOT_OUT/etc/udev/rules.d/72-sos-usb-automount.rules" << 'EOF'
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/bin/sos-power-helper usb-mount %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-umount %k"
+EOF
+
+# Lanzador "Expulsar memorias USB"
+cat > "$ROOT_OUT/usr/share/applications/sos-usb-eject.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Expulsar memorias USB
+Comment=Desmonta con seguridad todos los pendrives y tarjetas montados en /media
+Exec=sh -c 'sudo -n /usr/local/bin/sos-power-helper usb-umount all && notify-send "MyKOS SOS" "Ya puedes retirar las memorias USB" || true'
+Icon=media-eject
+Terminal=false
+Categories=System;Utility;
+EOF
 
 # 6. Iconos, lanzadores .desktop y asociaciones MIME por defecto para Thunar
 ICONS_SRC="$REPO_ROOT/sos-settings/assets/icons"
@@ -269,6 +286,17 @@ if [ -f /etc/rc.d/init.d/networkmanager ] && ! grep -q "wifi-recover" /etc/rc.d/
     sed -i '/start_daemon \/usr\/sbin\/NetworkManager/i \      /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true' /etc/rc.d/init.d/networkmanager 2>/dev/null || true
 fi
 [ -x /usr/local/bin/sos-power-helper ] && /usr/local/bin/sos-power-helper wifi-recover >/dev/null 2>&1 || true
+
+# Automontaje USB: marcador en Thunar + montar ahora los USB ya conectados
+mkdir -p /media
+for bm_dir in /etc/skel/.config/gtk-3.0 /home/*/.config/gtk-3.0; do
+    [ -d "$(dirname "$bm_dir")" ] || continue
+    mkdir -p "$bm_dir"
+    grep -q "file:///media" "$bm_dir/bookmarks" 2>/dev/null || echo "file:///media Memorias USB" >> "$bm_dir/bookmarks"
+    owner="$(stat -c %U "$(dirname "$bm_dir")" 2>/dev/null || echo root)"
+    chown -R "$owner" "$bm_dir" 2>/dev/null || true
+done
+[ -x /usr/local/bin/sos-power-helper ] && /usr/local/bin/sos-power-helper usb-scan >/dev/null 2>&1 || true
 
 # Anclar las nuevas utilidades en panel.json de los usuarios existentes sin borrar su personalización
 python3 - << 'PY' 2>/dev/null || true

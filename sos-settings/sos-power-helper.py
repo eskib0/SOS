@@ -248,6 +248,169 @@ def recover_wifi() -> int:
     return 0
 
 
+USB_DEV_RE = __import__("re").compile(r"^(sd[a-z]{1,2}[0-9]{0,3}|mmcblk[0-9]{1,2}p[0-9]{1,3})$")
+MEDIA_ROOT = Path("/media")
+
+
+def _active_desktop_user() -> tuple[str, int, int]:
+    """Usuario dueño de la sesión gráfica activa (xfce4-session); por defecto el primer UID >= 1000."""
+    proc = Path("/proc")
+    for pdir in proc.iterdir():
+        if not pdir.name.isdigit():
+            continue
+        try:
+            if (pdir / "comm").read_text().strip() in ("xfce4-session", "xfwm4"):
+                uid = pdir.stat().st_uid
+                pw = pwd.getpwuid(uid)
+                return pw.pw_name, pw.pw_uid, pw.pw_gid
+        except (OSError, KeyError):
+            continue
+    for pw in sorted(pwd.getpwall(), key=lambda p: p.pw_uid):
+        if 1000 <= pw.pw_uid < 60000:
+            return pw.pw_name, pw.pw_uid, pw.pw_gid
+    return "root", 0, 0
+
+
+def _is_removable_usb(dev: str) -> bool:
+    base = __import__("re").sub(r"(p?[0-9]+)$", "", dev) if dev.startswith("mmcblk") else __import__("re").sub(r"[0-9]+$", "", dev)
+    sysb = Path("/sys/block") / base
+    if not sysb.exists():
+        return False
+    try:
+        real = str(sysb.resolve())
+        removable = (sysb / "removable").read_text().strip() == "1"
+    except OSError:
+        return False
+    return "/usb" in real or removable or base.startswith("mmcblk")
+
+
+def _mounted_devices() -> dict:
+    out = {}
+    try:
+        for ln in Path("/proc/mounts").read_text().splitlines():
+            parts = ln.split()
+            if len(parts) >= 2 and parts[0].startswith("/dev/"):
+                out[parts[0]] = parts[1].replace("\\040", " ")
+    except OSError:
+        pass
+    return out
+
+
+def _blkid(dev_node: str, tag: str) -> str:
+    r = subprocess.run(["/sbin/blkid", "-c", "/dev/null", "-s", tag, "-o", "value", dev_node],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return r.stdout.strip()
+
+
+def usb_mount(dev: str) -> int:
+    """Monta un pendrive/tarjeta USB en /media/<usuario>/<etiqueta> con permisos del usuario de escritorio."""
+    if not USB_DEV_RE.match(dev) or not _is_removable_usb(dev):
+        return 2
+    node = f"/dev/{dev}"
+    if not Path(node).exists() or node in _mounted_devices():
+        return 0
+    fstype = _blkid(node, "TYPE")
+    if fstype not in ("vfat", "exfat", "ntfs", "ntfs3", "ext2", "ext3", "ext4", "iso9660", "udf", "btrfs", "xfs"):
+        return 0
+    label = _blkid(node, "LABEL") or _blkid(node, "UUID") or dev
+    label = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in label)[:48] or dev
+    user, uid, gid = _active_desktop_user()
+
+    user_media = MEDIA_ROOT / user
+    user_media.mkdir(parents=True, exist_ok=True)
+    os.chown(user_media, 0, gid)
+    os.chmod(user_media, 0o750)
+    target = user_media / label
+    n = 1
+    while target.exists() and os.path.ismount(target):
+        n += 1
+        target = user_media / f"{label}_{n}"
+    target.mkdir(parents=True, exist_ok=True)
+
+    base_opts = "nosuid,nodev,noatime"
+    if fstype in ("vfat", "exfat"):
+        opts = f"{base_opts},uid={uid},gid={gid},fmask=0133,dmask=0022,utf8"
+        fs_arg = fstype
+    elif fstype in ("ntfs", "ntfs3"):
+        opts = f"{base_opts},uid={uid},gid={gid},fmask=0133,dmask=0022"
+        fs_arg = "ntfs3"
+    elif fstype in ("iso9660", "udf"):
+        opts = f"{base_opts},ro"
+        fs_arg = fstype
+    else:
+        opts = base_opts
+        fs_arg = fstype
+
+    for mp in ("/sbin/modprobe", "/usr/sbin/modprobe"):
+        if Path(mp).exists() and fs_arg in ("exfat", "ntfs3"):
+            subprocess.run([mp, fs_arg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            break
+
+    r = subprocess.run(["/bin/mount", "-t", fs_arg, "-o", opts, node, str(target)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+        return 1
+
+    # Abrir Thunar en la sesión del usuario mostrando el USB recién montado
+    try:
+        home = pwd.getpwnam(user).pw_dir
+        env = {"DISPLAY": ":0", "XAUTHORITY": f"{home}/.Xauthority", "HOME": home, "USER": user,
+               "PATH": "/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/tmp/runtime-{uid}"}
+        if uid != 0 and Path("/usr/bin/thunar").exists():
+            def _drop():
+                os.setgid(gid)
+                os.initgroups(user, gid)
+                os.setuid(uid)
+            subprocess.Popen(["/usr/bin/thunar", str(target)], env=env, preexec_fn=_drop,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+    return 0
+
+
+def usb_umount(dev: str) -> int:
+    """Desmonta un USB concreto (sdb1) o todos los montados bajo /media (all)."""
+    mounted = _mounted_devices()
+    targets = []
+    for node, mpt in mounted.items():
+        if not mpt.startswith("/media/"):
+            continue
+        if dev == "all" or node == f"/dev/{dev}":
+            targets.append((node, mpt))
+    if dev != "all" and not USB_DEV_RE.match(dev):
+        return 2
+    subprocess.run(["sync"])
+    rc = 0
+    for _node, mpt in targets:
+        r = subprocess.run(["/bin/umount", mpt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            r = subprocess.run(["/bin/umount", "-l", mpt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            try:
+                Path(mpt).rmdir()
+            except OSError:
+                pass
+        else:
+            rc = 1
+    return rc
+
+
+def usb_scan() -> int:
+    """Monta todos los USB ya conectados (útil al iniciar sesión o si udev no disparó)."""
+    for part in sorted(Path("/sys/class/block").iterdir()):
+        name = part.name
+        if not USB_DEV_RE.match(name):
+            continue
+        has_children = any(c.name.startswith(name) and c.name != name for c in Path("/sys/class/block").iterdir())
+        if (part / "partition").exists() or not has_children:
+            usb_mount(name)
+    return 0
+
+
 def do_power(action: str) -> int:
     try:
         os.sync()
@@ -294,6 +457,12 @@ def main() -> int:
     if action == "usb-wifi-eject":
         eject_usb_wifi_zerocd()
         return 0
+    if action == "usb-mount" and len(sys.argv) >= 3:
+        return usb_mount(sys.argv[2].strip())
+    if action == "usb-umount" and len(sys.argv) >= 3:
+        return usb_umount(sys.argv[2].strip())
+    if action == "usb-scan":
+        return usb_scan()
     if action == "verify-user" and len(sys.argv) >= 3:
         username = sys.argv[2].strip()
         password = sys.stdin.readline().rstrip("\r\n")

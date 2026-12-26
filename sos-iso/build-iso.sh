@@ -804,6 +804,13 @@ EOF
 cat > "$ROOTFS/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
 ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
 EOF
+# Automontaje de pendrives/tarjetas USB en /media/<usuario>/<etiqueta> (SOS no usa udisks2/gvfs)
+cat > "$ROOTFS/etc/udev/rules.d/72-sos-usb-automount.rules" << 'EOF'
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/bin/sos-power-helper usb-mount %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-umount %k"
+EOF
+mkdir -p "$ROOTFS/media" "$SKEL/.config/gtk-3.0"
+grep -q "file:///media" "$SKEL/.config/gtk-3.0/bookmarks" 2>/dev/null || echo "file:///media Memorias USB" >> "$SKEL/.config/gtk-3.0/bookmarks"
 
 # Desbloquear RFKILL (incluyendo el falso hard-block de ideapad_laptop en Lenovo B590) antes de arrancar NetworkManager
 if [ -f "$ROOTFS/etc/rc.d/init.d/networkmanager" ] && ! grep -q "wifi-recover" "$ROOTFS/etc/rc.d/init.d/networkmanager"; then

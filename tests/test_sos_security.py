@@ -284,6 +284,14 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         ):
             self.assertIn(sym, frag, f"Falta driver Wi-Fi esencial en sos-universal.fragment.txt: {sym}")
 
+    def test_14_usb_automount_validates_device_names(self):
+        h = self.sos_power_helper
+        for ok in ("sdb1", "sdc", "mmcblk0p1"):
+            self.assertTrue(h.USB_DEV_RE.match(ok))
+        for bad in ("../sda1", "sda1;rm", "nvme0n1p1", "loop0", "sdb1 x"):
+            self.assertIsNone(h.USB_DEV_RE.match(bad))
+        self.assertEqual(h.usb_mount("../etc"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
