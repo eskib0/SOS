@@ -167,6 +167,7 @@ rm -f "/tmp/.sos-logout-$(id -u)"
 
 exec dbus-launch --exit-with-session /bin/sh -c '
     /usr/local/bin/start-pipewire.sh >/dev/null 2>&1 &
+    (sleep 3 && sudo -n /usr/local/bin/sos-power-helper usb-scan >/dev/null 2>&1 || true) &
     /usr/bin/startxfce4
     RC=$?
     echo "[xinitrc] startxfce4 termino con codigo $RC en $(date)"
@@ -804,13 +805,26 @@ EOF
 cat > "$ROOTFS/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
 ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
 EOF
-# Automontaje de pendrives/tarjetas USB en /media/<usuario>/<etiqueta> (SOS no usa udisks2/gvfs)
+# Automontaje de pendrives/tarjetas USB en /media/<usuario>/<etiqueta> (usando nsenter al mount namespace de PID 1)
 cat > "$ROOTFS/etc/udev/rules.d/72-sos-usb-automount.rules" << 'EOF'
-ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/bin/sos-power-helper usb-mount %k"
-ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-umount %k"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/bin/nsenter -t 1 -m -- /usr/local/bin/sos-power-helper usb-mount %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/bin/nsenter -t 1 -m -- /usr/local/bin/sos-power-helper usb-umount %k"
 EOF
 mkdir -p "$ROOTFS/media" "$SKEL/.config/gtk-3.0"
 grep -q "file:///media" "$SKEL/.config/gtk-3.0/bookmarks" 2>/dev/null || echo "file:///media Memorias USB" >> "$SKEL/.config/gtk-3.0/bookmarks"
+
+cat > "$ROOTFS/usr/share/applications/sos-usb-eject.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Expulsar memorias USB
+Comment=Desmonta con seguridad todos los pendrives y tarjetas montados en /media
+Exec=sh -c 'sudo -n /usr/local/bin/sos-power-helper usb-umount all && notify-send "MyKOS SOS" "Ya puedes retirar las memorias USB" || true'
+Icon=media-eject
+Terminal=false
+Categories=System;Utility;
+EOF
+chmod 644 "$ROOTFS/usr/share/applications/sos-usb-eject.desktop"
 
 # Desbloquear RFKILL (incluyendo el falso hard-block de ideapad_laptop en Lenovo B590) antes de arrancar NetworkManager
 if [ -f "$ROOTFS/etc/rc.d/init.d/networkmanager" ] && ! grep -q "wifi-recover" "$ROOTFS/etc/rc.d/init.d/networkmanager"; then

@@ -118,8 +118,8 @@ cat > "$ROOT_OUT/etc/udev/rules.d/71-sos-usb-wifi-modeswitch.rules" << 'EOF'
 ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-wifi-eject"
 EOF
 cat > "$ROOT_OUT/etc/udev/rules.d/72-sos-usb-automount.rules" << 'EOF'
-ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/bin/sos-power-helper usb-mount %k"
-ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/local/bin/sos-power-helper usb-umount %k"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/bin/nsenter -t 1 -m -- /usr/local/bin/sos-power-helper usb-mount %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*[0-9]|sd[a-z]|mmcblk[0-9]p[0-9]*", RUN+="/usr/bin/nsenter -t 1 -m -- /usr/local/bin/sos-power-helper usb-umount %k"
 EOF
 
 # Lanzador "Expulsar memorias USB"
