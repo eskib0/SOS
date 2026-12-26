@@ -76,13 +76,16 @@ def get_local_version_info() -> dict:
     ver = "13.0.0"
     if OS_RELEASE_FILE.is_file():
         try:
+            kv = {}
             for ln in OS_RELEASE_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
-                if ln.startswith("VERSION_ID="):
-                    ver = ln.split("=", 1)[1].strip().strip('"')
-                    break
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    kv[k.strip()] = v.strip().strip('"')
+            if kv.get("ID") == "sos" and kv.get("VERSION_ID"):
+                ver = kv["VERSION_ID"]
         except OSError:
             pass
-    if ver == "13.0":
+    if ver in ("13.0", "1.0", "12.4"):
         ver = "13.0.0"
     return {
         "name": "MyKOS SOS",
