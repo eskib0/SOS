@@ -259,7 +259,10 @@ def _safe_extract_tar(tar_path: Path, dst_dir: Path):
                 cur = cur / part
                 if cur.is_symlink():
                     raise RuntimeError(f"Escritura a través de directorio symlink bloqueada: {member.name}")
-            tf.extract(member, dst_dir, set_attrs=True)
+            try:
+                tf.extract(member, dst_dir, set_attrs=True, filter="fully_trusted")
+            except TypeError:
+                tf.extract(member, dst_dir, set_attrs=True)
 
 
 def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_progress=None) -> int:

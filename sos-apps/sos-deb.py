@@ -11,6 +11,7 @@ Adaptado específicamente para Linux From Scratch (MyKOS SOS):
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from pathlib import Path
@@ -69,59 +71,175 @@ treeview.view:selected { background-color: #15a6f0; color: #ffffff; }
 """
 
 
-def _audit_deb_tar(tar_file: Path):
-    """Audita el contenido del tar de un .deb antes de extraerlo: bloquea '..', dispositivos, FIFOs, setuid/setgid y symlinks que escapen."""
-    nm = tar_file.name.lower()
-    list_cmd = ["tar", "-tvf", str(tar_file)]
-    if nm.endswith(".zst"):
-        list_cmd = ["tar", "--zstd", "-tvf", str(tar_file)]
-    p = subprocess.run(list_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+def _strip_dot_slash(path_str: str) -> str:
+    s = path_str
+    while s.startswith("./"):
+        s = s[2:]
+    return "" if s == "." else s
 
-    seen_symlinks = set()
-    for ln in p.stdout.splitlines():
-        parts = ln.split(None, 5)
-        if len(parts) < 6:
-            continue
-        perms, raw_entry = parts[0], parts[5]
-        if perms[0] in ("b", "c", "p"):
+
+def _extract_deb_ar(deb_path: Path, dst_dir: Path) -> tuple[Path, Path]:
+    """Extrae control.tar.* y data.tar.* leyendo directamente la estructura binaria Unix ar (!<arch>) del .deb."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    ctrl_tar: Path | None = None
+    data_tar: Path | None = None
+
+    with deb_path.open("rb") as fh:
+        if fh.read(8) != b"!<arch>\n":
+            raise RuntimeError("El archivo no tiene firma binaria Debian ar (!<arch>).")
+
+        while True:
+            hdr = fh.read(60)
+            if not hdr:
+                break
+            if len(hdr) != 60 or hdr[58:60] != b"`\n":
+                raise RuntimeError("Cabecera binaria ar corrupta en paquete .deb.")
+
+            raw_name = hdr[0:16].decode("ascii", errors="replace").strip()
+            name = raw_name[:-1] if raw_name.endswith("/") else raw_name
+            try:
+                size = int(hdr[48:58].decode("ascii").strip())
+            except ValueError as exc:
+                raise RuntimeError("Tamaño de miembro ar inválido en paquete .deb.") from exc
+
+            if size < 0 or not name or "/" in name or "\\" in name or ".." in name:
+                raise RuntimeError(f"Nombre o tamaño de miembro ar inseguro en .deb: {raw_name!r}")
+
+            if name.startswith(("control.tar", "data.tar")):
+                out_file = dst_dir / name
+                rem = size
+                with out_file.open("wb") as out_fh:
+                    while rem > 0:
+                        chunk = fh.read(min(65536, rem))
+                        if not chunk:
+                            raise RuntimeError("Fin de archivo inesperado leyendo miembro ar del .deb.")
+                        out_fh.write(chunk)
+                        rem -= len(chunk)
+                if name.startswith("control.tar"):
+                    ctrl_tar = out_file
+                elif name.startswith("data.tar"):
+                    data_tar = out_file
+            else:
+                fh.seek(size, os.SEEK_CUR)
+
+            if size % 2 == 1:
+                fh.read(1)
+
+    if not ctrl_tar or not data_tar:
+        raise RuntimeError("El archivo no es un paquete Debian (.deb) válido (faltan control.tar o data.tar).")
+    return ctrl_tar, data_tar
+
+
+@contextlib.contextmanager
+def _open_deb_tar(tar_file: Path):
+    """Abre cualquier miembro tar de un .deb (incluyendo .tar.zst vía stream zstd -dc) como objeto binario tarfile.TarFile."""
+    nm = tar_file.name.lower()
+    if nm.endswith((".tar.zst", ".tzst")):
+        with tempfile.NamedTemporaryFile(prefix="sos-deb-zst-", suffix=".tar") as tmp_fh:
+            subprocess.run(
+                ["zstd", "-dc", "--", str(tar_file)],
+                stdout=tmp_fh,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            tmp_fh.flush()
+            tmp_fh.seek(0)
+            with tarfile.open(fileobj=tmp_fh, mode="r:") as tf:
+                yield tf
+    else:
+        with tarfile.open(tar_file, mode="r:*") as tf:
+            yield tf
+
+
+def _audit_deb_tar_members(members: list[tarfile.TarInfo]):
+    """Audita estructuras binarias TarInfo directamente (sin parsear texto de tar -tvf)."""
+    seen_symlinks: set[str] = set()
+    for m in members:
+        raw_entry = m.name
+        if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
             raise RuntimeError(f"Dispositivo especial o FIFO no permitido en paquete .deb: {raw_entry}")
-        if "s" in perms.lower():
+        if m.mode & 0o6000:
             raise RuntimeError(f"Binario setuid/setgid bloqueado por seguridad en paquete .deb: {raw_entry}")
 
-        link_to = None
-        if perms[0] == "l" and " -> " in raw_entry:
-            entry_name, link_to = raw_entry.split(" -> ", 1)
-        elif perms[0] == "h" and " link to " in raw_entry:
-            entry_name, link_to = raw_entry.split(" link to ", 1)
-        else:
-            entry_name = raw_entry
+        if raw_entry.startswith("/") or ".." in Path(raw_entry).parts:
+            raise RuntimeError(f"Ruta fuera de raíz bloqueada en .deb: {raw_entry}")
 
-        clean = entry_name.lstrip("./")
-        if entry_name.startswith("/") or ".." in Path(entry_name).parts:
-            raise RuntimeError(f"Ruta fuera de raíz bloqueada en .deb: {entry_name}")
-
-        # Bloquear escritura a través de un directorio padre que el propio .deb haya declarado como symlink
+        clean = _strip_dot_slash(raw_entry)
         cur = ""
         for comp in Path(clean).parts[:-1]:
             cur = f"{cur}/{comp}" if cur else comp
             if cur in seen_symlinks:
-                raise RuntimeError(f"Ruta a través de directorio symlink bloqueada en .deb: {entry_name}")
+                raise RuntimeError(f"Ruta a través de directorio symlink bloqueada en .deb: {raw_entry}")
 
-        if perms[0] == "l" and clean:
-            seen_symlinks.add(clean.rstrip("/"))
-        if link_to is not None and ".." in Path(link_to).parts:
-            resolved = os.path.normpath(os.path.join("/DEBROOT", os.path.dirname(clean), link_to))
+        if m.issym():
+            if clean:
+                seen_symlinks.add(clean.rstrip("/"))
+            link_to = m.linkname
+            if link_to.startswith("/"):
+                if ".." in Path(link_to).parts:
+                    raise RuntimeError(f"Symlink absoluto con '..' bloqueado en .deb: {raw_entry} -> {link_to}")
+            else:
+                resolved = os.path.normpath(os.path.join("/DEBROOT", os.path.dirname(clean), link_to))
+                if not (resolved == "/DEBROOT" or resolved.startswith("/DEBROOT/")):
+                    raise RuntimeError(f"Enlace escapando de la raíz del .deb bloqueado: {raw_entry} -> {link_to}")
+        elif m.islnk():
+            link_to = m.linkname
+            if link_to.startswith("/") or ".." in Path(link_to).parts:
+                raise RuntimeError(f"Hardlink fuera de raíz bloqueado en .deb: {raw_entry} -> {link_to}")
+            lclean = _strip_dot_slash(link_to)
+            lcur = ""
+            for comp in Path(lclean).parts[:-1]:
+                lcur = f"{lcur}/{comp}" if lcur else comp
+                if lcur in seen_symlinks:
+                    raise RuntimeError(f"Hardlink a través de symlink bloqueado en .deb: {raw_entry} -> {link_to}")
+            resolved = os.path.normpath(os.path.join("/DEBROOT", lclean))
             if not (resolved == "/DEBROOT" or resolved.startswith("/DEBROOT/")):
-                raise RuntimeError(f"Enlace escapando de la raíz del .deb bloqueado: {entry_name} -> {link_to}")
+                raise RuntimeError(f"Hardlink escapando de la raíz del .deb bloqueado: {raw_entry} -> {link_to}")
+
+
+def _audit_deb_tar(tar_file: Path):
+    """Audita el contenido del tar de un .deb leyendo directamente cabeceras binarias TarInfo."""
+    with _open_deb_tar(tar_file) as tf:
+        _audit_deb_tar_members(tf.getmembers())
 
 
 def _extract_tar_member(tar_file: Path, dst_dir: Path):
-    _audit_deb_tar(tar_file)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    nm = tar_file.name.lower()
-    base_flags = ["--no-same-owner", "--no-same-permissions", "-xf", str(tar_file), "-C", str(dst_dir)]
-    cmd = ["tar", "--zstd", *base_flags] if nm.endswith(".zst") else ["tar", *base_flags]
-    subprocess.run(cmd, check=True)
+    dst_real = os.path.realpath(dst_dir)
+    uid = os.geteuid()
+    gid = os.getegid()
+
+    with _open_deb_tar(tar_file) as tf:
+        members = tf.getmembers()
+        _audit_deb_tar_members(members)
+        for m in members:
+            clean = _strip_dot_slash(m.name)
+            if not clean:
+                continue
+            target = os.path.normpath(os.path.join(dst_real, clean))
+            if not (target == dst_real or target.startswith(dst_real + os.sep)):
+                raise RuntimeError(f"Ruta fuera de destino bloqueada en .deb: {m.name}")
+            cur = Path(dst_real)
+            for part in Path(clean).parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RuntimeError(f"Extracción a través de directorio symlink bloqueada en .deb: {m.name}")
+
+            m.name = clean
+            m.uid = uid
+            m.gid = gid
+            m.uname = ""
+            m.gname = ""
+            if m.isdir():
+                m.mode = (m.mode & 0o0777) | 0o0700
+            elif m.isfile():
+                m.mode = (m.mode & 0o0777) | 0o0600
+            elif m.islnk():
+                m.linkname = _strip_dot_slash(m.linkname)
+            try:
+                tf.extract(m, dst_dir, set_attrs=True, filter="fully_trusted")
+            except TypeError:
+                tf.extract(m, dst_dir, set_attrs=True)
 
 
 def parse_control_text(txt: str) -> dict:
@@ -145,12 +263,7 @@ def inspect_deb(deb_path: Path) -> dict:
 
     with tempfile.TemporaryDirectory(prefix="sos-deb-inspect-") as td:
         tmp = Path(td)
-        subprocess.run(["ar", "x", str(deb_path)], cwd=str(tmp), check=True)
-
-        ctrl_tar = next((p for p in tmp.iterdir() if p.name.startswith("control.tar")), None)
-        data_tar = next((p for p in tmp.iterdir() if p.name.startswith("data.tar")), None)
-        if not ctrl_tar or not data_tar:
-            raise RuntimeError("El archivo no es un paquete Debian (.deb) válido.")
+        ctrl_tar, data_tar = _extract_deb_ar(deb_path, tmp)
 
         ctrl_dir = tmp / "ctrl"
         _extract_tar_member(ctrl_tar, ctrl_dir)
@@ -219,11 +332,7 @@ def install_deb_root(deb_path: Path, emit_log) -> int:
         emit_log(f"==> Analizando paquete {deb_path.name}...")
         with tempfile.TemporaryDirectory(prefix="sos-deb-inst-") as td:
             tmp = Path(td)
-            subprocess.run(["ar", "x", str(deb_path)], cwd=str(tmp), check=True)
-            ctrl_tar = next((p for p in tmp.iterdir() if p.name.startswith("control.tar")), None)
-            data_tar = next((p for p in tmp.iterdir() if p.name.startswith("data.tar")), None)
-            if not ctrl_tar or not data_tar:
-                raise RuntimeError("Estructura .deb inválida.")
+            ctrl_tar, data_tar = _extract_deb_ar(deb_path, tmp)
 
             ctrl_dir = tmp / "ctrl"
             data_dir = tmp / "data"

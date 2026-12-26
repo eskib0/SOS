@@ -151,15 +151,14 @@ export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
 export XFSM_VERBOSE=1
 
-# Asegurar directorios de sockets X11/ICE, permisos DRM y cookie X11
+# Asegurar directorios de sockets X11/ICE y cookie X11 privada (0600)
 sudo -n mkdir -p -m 1777 /tmp/.ICE-unix /tmp/.X11-unix 2>/dev/null || true
-sudo -n chmod 666 /dev/dri/* /dev/fb* 2>/dev/null || true
 AUTH_SRC="$(ls -t "$HOME"/.serverauth.* "$HOME/.Xauthority" 2>/dev/null | head -n 1)"
 if [ -n "$AUTH_SRC" ] && [ -f "$AUTH_SRC" ]; then
     [ "$AUTH_SRC" != "$HOME/.Xauthority" ] && cp -f "$AUTH_SRC" "$HOME/.Xauthority" 2>/dev/null || true
+    chmod 600 "$HOME/.Xauthority" 2>/dev/null || true
     export XAUTHORITY="$HOME/.Xauthority"
 fi
-xhost +SI:localuser:root >/dev/null 2>&1 || true
 
 setxkbmap es 2>/dev/null || true
 [ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
@@ -1292,10 +1291,15 @@ PRETTY_NAME="MyKOS SOS ${SOS_VERSION} (LFS 12.4)"
 VERSION_CODENAME="soberano"
 EOF
 
-# En modo Live (overlayfs), saltar checkfs y remount de / que no aplica a overlay
+# Marcador explícito de sesión Live (propiedad root:root 0444; eliminado por sos-installer al instalar en disco)
+printf "MyKOS SOS Live Session (%s)\n" "${SOS_VERSION}" > "$ROOTFS/etc/sos-live-session"
+chown 0:0 "$ROOTFS/etc/sos-live-session"
+chmod 444 "$ROOTFS/etc/sos-live-session"
+
+# En modo Live, saltar checkfs y remount de / que no aplica al medio Live
 for rc_script in "$ROOTFS/etc/rc.d/init.d/checkfs" "$ROOTFS/etc/rc.d/init.d/mountfs"; do
-    if [ -f "$rc_script" ] && ! grep -q "overlay" "$rc_script"; then
-        sed -i '/^[[:space:]]*start)/a \      if grep -q " / overlay " /proc/mounts 2>/dev/null; then echo "  *   Modo Live (overlayfs): omitiendo '"$(basename "$rc_script")"'..."; exit 0; fi' "$rc_script" || true
+    if [ -f "$rc_script" ] && ! grep -q "sos-live-session" "$rc_script"; then
+        sed -i '/^[[:space:]]*start)/a \      if [ -f /etc/sos-live-session ]; then echo "  *   Modo Live: omitiendo '"$(basename "$rc_script")"'..."; exit 0; fi' "$rc_script" || true
     fi
 done
 

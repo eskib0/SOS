@@ -10,6 +10,7 @@ import ctypes.util
 import hmac
 import os
 import pwd
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -31,9 +32,18 @@ def _load_libcrypt():
     return None
 
 
-def _is_live_overlay() -> bool:
+def _is_live_session(
+    marker_path: Path = Path("/etc/sos-live-session"),
+    squash_ro: Path = Path("/mnt/ro/usr"),
+) -> bool:
+    """Verifica sesión Live auténtica mediante marcador explícito root:root 0444 (no symlink) + capa squashfs."""
     try:
-        return " / overlay " in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        st = os.lstat(marker_path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            return False
+        return squash_ro.is_dir()
     except OSError:
         return False
 
@@ -63,7 +73,7 @@ def verify_user(username: str, password: str) -> bool:
     if shadow_hash is None or shadow_hash in ("!", "*", "!!", "!*"):
         return False
     if shadow_hash == "":
-        return bool(username == "sos" and _is_live_overlay())
+        return bool(username == "sos" and _is_live_session())
     if not password:
         return False
 

@@ -40,6 +40,7 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         cls.sos_archive = load_module("sos_archive", "sos-apps/sos-archive.py")
         cls.sos_deb = load_module("sos_deb", "sos-apps/sos-deb.py")
         cls.sos_installer = load_module("sos_installer", "sos-iso/sos-installer.py")
+        cls.sos_power_helper = load_module("sos_power_helper", "sos-settings/sos-power-helper.py")
         cls.centinela = load_module("centinela_sos", "centinela/sos")
 
     def test_01_all_python_files_valid_ast_and_no_hardcoded_personal_paths(self):
@@ -61,6 +62,8 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"Error de sintaxis en {sh}: {r.stderr}")
             txt = sh.read_text(encoding="utf-8")
             self.assertNotIn("/home/ruben", txt, f"Ruta personal cableada encontrada en {sh}")
+            self.assertNotIn("chmod 666", txt, f"Permiso inseguro chmod 666 detectado en {sh}")
+            self.assertNotIn("chmod 777", txt, f"Permiso inseguro chmod 777 detectado en {sh}")
 
     def test_03_version_comparison_logic(self):
         u = self.sos_update
@@ -178,6 +181,78 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         )
         self.assertIn("systemctl", bad)
         self.assertIn("apt-get", bad)
+
+    def test_10_default_wallpaper_is_real_jpeg_not_symlink(self):
+        wp = REPO_ROOT / "sos-settings" / "assets" / "wallpapers" / "sos-wallpaper.jpg"
+        self.assertTrue(wp.exists(), "Falta sos-wallpaper.jpg")
+        self.assertFalse(wp.is_symlink(), "sos-wallpaper.jpg no debe ser un symlink en git")
+        data = wp.read_bytes()
+        self.assertGreater(len(data), 50_000, "sos-wallpaper.jpg parece un placeholder demasiado pequeño")
+        self.assertTrue(data.startswith(b"\xff\xd8\xff"), "sos-wallpaper.jpg no tiene cabecera JPEG válida")
+
+    def test_11_binary_tarinfo_handles_tricky_filenames_and_zstd(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            raw_tar = tmp / "tricky.tar"
+            zst_tar = tmp / "tricky.tar.zst"
+            tricky_name = "usr/share/doc/archivo con espacios -> trampa.txt"
+            payload = b"contenido integro binario\n"
+
+            with tarfile.open(raw_tar, "w") as tf:
+                ti = tarfile.TarInfo(f"./{tricky_name}")
+                ti.size = len(payload)
+                ti.mode = 0o0644
+                tf.addfile(ti, io.BytesIO(payload))
+
+            subprocess.run(["zstd", "-q", "-f", str(raw_tar), "-o", str(zst_tar)], check=True)
+
+            # sos-deb: auditoría y extracción binaria sobre .tar.zst con " -> " en el nombre
+            self.sos_deb._audit_deb_tar(zst_tar)
+            deb_out = tmp / "deb_out"
+            self.sos_deb._extract_tar_member(zst_tar, deb_out)
+            self.assertEqual((deb_out / tricky_name).read_bytes(), payload)
+
+            # sos-archive: inspección y extracción binaria sobre .tar.zst
+            entries = self.sos_archive.inspect_archive(zst_tar)
+            self.assertEqual(len(entries), 1)
+            self.assertIn("archivo con espacios -> trampa.txt", entries[0][0])
+            arc_out = tmp / "arc_out"
+            self.sos_archive.extract_archive_safe(zst_tar, arc_out)
+            self.assertEqual((arc_out / tricky_name).read_bytes(), payload)
+
+            # Y un .tar.zst malicioso con symlink externo sigue bloqueado binariamente
+            evil_raw = tmp / "evil.tar"
+            evil_zst = tmp / "evil.tar.zst"
+            with tarfile.open(evil_raw, "w") as tf:
+                ti = tarfile.TarInfo("link_escape")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "../../../../etc/shadow"
+                tf.addfile(ti)
+            subprocess.run(["zstd", "-q", "-f", str(evil_raw), "-o", str(evil_zst)], check=True)
+            with self.assertRaises(RuntimeError):
+                self.sos_deb._audit_deb_tar(evil_zst)
+            with self.assertRaises(RuntimeError):
+                self.sos_archive.extract_archive_safe(evil_zst, tmp / "evil_dst")
+
+    def test_12_explicit_live_session_marker_validation(self):
+        chk = self.sos_power_helper._is_live_session
+        # En un sistema instalado normal sin /etc/sos-live-session debe dar False
+        self.assertFalse(chk())
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_ro = tmp / "ro_usr"
+            fake_ro.mkdir()
+            marker = tmp / "sos-live-session"
+            marker.write_text("MyKOS SOS Live\n", encoding="utf-8")
+            os.chmod(marker, 0o444)
+
+            # Si el marcador es un symlink o no pertenece a root (cuando corremos sin root), debe rechazarse
+            sym = tmp / "sym-marker"
+            sym.symlink_to(marker)
+            self.assertFalse(chk(marker_path=sym, squash_ro=fake_ro))
+            if os.geteuid() != 0:
+                self.assertFalse(chk(marker_path=marker, squash_ro=fake_ro))
 
 
 if __name__ == "__main__":

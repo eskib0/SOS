@@ -575,6 +575,9 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
         sudo_live = mnt / "etc" / "sudoers.d" / "sos-live"
         if sudo_live.exists():
             sudo_live.unlink()
+        live_marker = mnt / "etc" / "sos-live-session"
+        if live_marker.exists() or live_marker.is_symlink():
+            live_marker.unlink()
         sudoers_file = mnt / "etc" / "sudoers"
         if sudoers_file.exists():
             lines = [
@@ -758,6 +761,8 @@ fi
         missing = [str(f.relative_to(mnt)) for f in required_files if not f.exists()]
         if missing:
             raise RuntimeError("Faltan archivos críticos de arranque tras la instalación: " + ", ".join(missing))
+        if (mnt / "etc" / "sos-live-session").exists() or (mnt / "etc" / "sos-live-session").is_symlink():
+            raise RuntimeError("El marcador Live /etc/sos-live-session no debe permanecer en el sistema instalado.")
         if shutil.which("grub-script-check"):
             ok_chk, out_chk = run_cmd(["grub-script-check", str(grub_dir / "grub.cfg")])
             if not ok_chk:

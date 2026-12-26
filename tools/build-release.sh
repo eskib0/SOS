@@ -230,6 +230,10 @@ chmod 644 "$ROOT_OUT/usr/share/applications/mimeapps.list"
 cat > "$STAGE/post-install.sh" << 'EOF'
 #!/bin/sh
 chmod 755 /usr/local/bin/sos-* /opt/sos/apps/*.py 2>/dev/null || true
+# Retirar permisos permisivos heredados en .xinitrc de instalaciones previas
+for xrc in /etc/skel/.xinitrc /home/*/.xinitrc; do
+    [ -f "$xrc" ] && sed -i -e '/chmod [6]66 \/dev\/dri/d' -e '/xhost +SI:localuser:root/d' "$xrc" 2>/dev/null || true
+done
 mkdir -p /etc/ld.so.conf.d /var/lib/sos-deb/packages
 if [ ! -f /etc/ld.so.conf.d/debian-multiarch.conf ]; then
     printf "/usr/lib/x86_64-linux-gnu\n/usr/local/lib/x86_64-linux-gnu\n" > /etc/ld.so.conf.d/debian-multiarch.conf
