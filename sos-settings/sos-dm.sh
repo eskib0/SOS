@@ -149,7 +149,15 @@ while true; do
     elif [ "$RESULT_LINE" = "ACTION:SUSPEND" ] || [ "$RC" -eq 12 ]; then
         echo "[sos-dm] Suspendiendo equipo..."
         sync
-        [ -w /sys/power/state ] && echo mem > /sys/power/state 2>/dev/null || true
+        if [ -x /usr/local/bin/sos-power-helper ]; then
+            /usr/local/bin/sos-power-helper suspend || echo "[sos-dm] Aviso: fallo al suspender"
+        elif [ -r /sys/power/state ] && [ -w /sys/power/state ]; then
+            if grep -qw mem /sys/power/state; then
+                echo mem > /sys/power/state 2>/dev/null || (grep -qw freeze /sys/power/state && echo freeze > /sys/power/state 2>/dev/null) || true
+            elif grep -qw freeze /sys/power/state; then
+                echo freeze > /sys/power/state 2>/dev/null || true
+            fi
+        fi
         sleep 1
         continue
     fi

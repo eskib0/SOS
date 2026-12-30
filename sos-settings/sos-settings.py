@@ -3583,6 +3583,12 @@ class DateTimePanel(BasePanel):
         self.tz_combo.set_active_id(cur_tz)
         card.pack_start(make_setting_row("Zona horaria", "Región horaria del sistema", self.tz_combo), False, False, 0)
 
+        self.tz_status_lbl = Gtk.Label(label="")
+        self.tz_status_lbl.set_xalign(0)
+        self.tz_status_lbl.set_line_wrap(True)
+        self.tz_status_lbl.get_style_context().add_class("sos-muted")
+        card.pack_start(self.tz_status_lbl, False, False, 2)
+
         btn_apply = Gtk.Button(label="Aplicar zona horaria")
         btn_apply.get_style_context().add_class("suggested-action")
         btn_apply.connect("clicked", self.on_apply_tz)
@@ -3591,21 +3597,55 @@ class DateTimePanel(BasePanel):
         card.pack_start(btn_row, False, False, 4)
 
         self.body.pack_start(card, False, False, 0)
+        self._refresh_tz_status()
         self._tick()
         GLib.timeout_add_seconds(1, self._tick)
 
-    def _detect_tz(self):
-        tz_file = Path("/etc/timezone")
-        if tz_file.exists():
-            val = tz_file.read_text(errors="replace").strip()
-            if val:
-                return val
-        lt = Path("/etc/localtime")
+    def _detect_tz_info(self, etc_dir=Path("/etc"), zoneinfo_dir=Path("/usr/share/zoneinfo")):
+        """Devuelve (tz_activa, aviso) comprobando que /etc/localtime exista y resuelva a tzdata válido."""
+        lt = etc_dir / "localtime"
+        tz_file = etc_dir / "timezone"
+        file_tz = ""
+        if tz_file.is_file():
+            file_tz = tz_file.read_text(errors="replace").strip()
+
+        resolved_tz = ""
+        warning = ""
         if lt.is_symlink():
-            target = str(lt.resolve())
-            if "zoneinfo/" in target:
-                return target.split("zoneinfo/", 1)[1]
-        return "Europe/Madrid"
+            try:
+                target = lt.resolve(strict=True)
+                target_str = str(target)
+                zi_prefix = str(zoneinfo_dir.resolve()) if zoneinfo_dir.exists() else str(zoneinfo_dir)
+                if target_str.startswith(zi_prefix.rstrip("/") + "/"):
+                    resolved_tz = target_str[len(zi_prefix.rstrip("/")) + 1:]
+                elif "zoneinfo/" in target_str:
+                    resolved_tz = target_str.split("zoneinfo/", 1)[1]
+            except OSError:
+                warning = "Aviso: /etc/localtime es un enlace roto (falta tzdata); el sistema está usando UTC."
+        elif lt.is_file():
+            resolved_tz = file_tz or "UTC"
+        else:
+            warning = "Aviso: /etc/localtime no existe; el sistema está usando UTC."
+
+        if resolved_tz and file_tz and resolved_tz != file_tz:
+            warning = f"Aviso: /etc/timezone indica {file_tz}, pero /etc/localtime apunta a {resolved_tz}."
+        if not resolved_tz and file_tz and not (zoneinfo_dir / file_tz).is_file():
+            warning = f"Aviso: falta {zoneinfo_dir / file_tz} (tzdata incompleto); el reloj opera en UTC."
+
+        active_tz = resolved_tz or file_tz or "UTC"
+        return active_tz, warning
+
+    def _detect_tz(self):
+        active_tz, _ = self._detect_tz_info()
+        return active_tz
+
+    def _refresh_tz_status(self):
+        active_tz, warning = self._detect_tz_info()
+        offset = time.strftime("%z")
+        if warning:
+            self.tz_status_lbl.set_text(f"{warning} (desfase actual: UTC{offset})")
+        else:
+            self.tz_status_lbl.set_text(f"Zona activa verificada: {active_tz} (UTC{offset})")
 
     def _tick(self):
         now = datetime.datetime.now()
@@ -3614,14 +3654,39 @@ class DateTimePanel(BasePanel):
 
     def on_apply_tz(self, _btn):
         tz = self.tz_combo.get_active_id() or "Europe/Madrid"
+        if not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", tz):
+            self.win.notify(f"Zona horaria no válida: {tz}", "error")
+            return
+        q_tz = shlex.quote(tz)
         script = f"""
 set -e
-ln -sf /usr/share/zoneinfo/{tz} /etc/localtime
-echo '{tz}' > /etc/timezone
+TZ_NAME={q_tz}
+ZI="/usr/share/zoneinfo/$TZ_NAME"
+if [ ! -f "$ZI" ]; then
+    echo "Falta el fichero de zona horaria $ZI (paquete tzdata ausente o incompleto)." >&2
+    exit 1
+fi
+ln -sf "../usr/share/zoneinfo/$TZ_NAME" /etc/localtime
+printf '%s\n' "$TZ_NAME" > /etc/timezone
+chmod 644 /etc/timezone
+mkdir -p /etc/sysconfig
+printf 'UTC=1\nCLOCKPARAMS=\n' > /etc/sysconfig/clock
+chmod 644 /etc/sysconfig/clock
+readlink -e /etc/localtime >/dev/null
 """
         ok, _, err = run_as_root_with_dialog(self.win, script, f"Cambiar la zona horaria a {tz}.")
         if ok:
-            self.win.notify(f"Zona horaria cambiada a {tz}.", "info")
+            try:
+                os.environ["TZ"] = tz
+                time.tzset()
+            except Exception:
+                pass
+            self._refresh_tz_status()
+            self._tick()
+            self.win.notify(
+                f"Zona horaria cambiada a {tz}. Reinicia la sesión o el panel para actualizar el reloj de la barra.",
+                "info",
+            )
         else:
             self.win.notify(f"No se pudo cambiar la zona horaria: {err}", "error")
 

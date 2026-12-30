@@ -45,8 +45,28 @@ mkdir -p "$MNT/usr/local/bin" "$MNT/usr/share/applications"
 
 install -m 755 "$SCRIPT_DIR/sos-settings.py" "$MNT/usr/local/bin/sos-settings"
 install -m 755 "$SCRIPT_DIR/sos-power-menu.py" "$MNT/usr/local/bin/sos-power-menu"
+install -m 755 "$SCRIPT_DIR/sos-power-helper.py" "$MNT/usr/local/bin/sos-power-helper"
 install -m 755 "$SCRIPT_DIR/sos-calendar-panel.py" "$MNT/usr/local/bin/sos-calendar-panel"
 install -m 755 "$SCRIPT_DIR/sos-app-menu.py" "$MNT/usr/local/bin/sos-app-menu"
+install -m 755 "$SCRIPT_DIR/sos-login.py" "$MNT/usr/local/bin/sos-login"
+install -m 755 "$SCRIPT_DIR/sos-dm.sh" "$MNT/usr/local/bin/sos-dm"
+
+# Asegurar @includedir /etc/sudoers.d y regla NOPASSWD de energía para grupo wheel
+if [ -f "$MNT/etc/sudoers" ]; then
+    chmod 640 "$MNT/etc/sudoers"
+    if ! grep -Eq '^[[:space:]]*[@#]includedir[[:space:]]+/etc/sudoers\.d' "$MNT/etc/sudoers"; then
+        echo '@includedir /etc/sudoers.d' >> "$MNT/etc/sudoers"
+    elif grep -Eq '^[[:space:]]*#@includedir[[:space:]]+/etc/sudoers\.d' "$MNT/etc/sudoers"; then
+        sed -i -E 's/^[[:space:]]*#(@includedir[[:space:]]+\/etc\/sudoers\.d)/\1/' "$MNT/etc/sudoers"
+    fi
+    chmod 440 "$MNT/etc/sudoers"
+fi
+mkdir -p "$MNT/etc/sudoers.d"
+cat > "$MNT/etc/sudoers.d/sos-wheel" << 'EOF'
+%wheel ALL=(ALL:ALL) ALL
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+EOF
+chmod 440 "$MNT/etc/sudoers.d/sos-wheel"
 
 APPS_DIR="$REPO_ROOT/sos-apps"
 if [ -f "$APPS_DIR/store.py" ]; then

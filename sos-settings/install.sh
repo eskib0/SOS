@@ -16,6 +16,28 @@ install -m 755 "$SCRIPT_DIR/sos-app-menu.py" /usr/local/bin/sos-app-menu
 install -m 755 "$SCRIPT_DIR/sos-login.py" /usr/local/bin/sos-login
 install -m 755 "$SCRIPT_DIR/sos-dm.sh" /usr/local/bin/sos-dm
 
+# Asegurar @includedir /etc/sudoers.d y regla NOPASSWD de energía para grupo wheel
+if [ -f /etc/sudoers ]; then
+    chmod 640 /etc/sudoers
+    if ! grep -Eq '^[[:space:]]*[@#]includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers; then
+        echo '@includedir /etc/sudoers.d' >> /etc/sudoers
+    elif grep -Eq '^[[:space:]]*#@includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers; then
+        sed -i -E 's/^[[:space:]]*#(@includedir[[:space:]]+\/etc\/sudoers\.d)/\1/' /etc/sudoers
+    fi
+    chmod 440 /etc/sudoers
+fi
+mkdir -p /etc/sudoers.d
+cat > /etc/sudoers.d/sos-wheel << 'EOF'
+%wheel ALL=(ALL:ALL) ALL
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+EOF
+chmod 440 /etc/sudoers.d/sos-wheel
+
+# Asegurar que el usuario que invocó sudo pertenece al grupo wheel
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && getent group wheel >/dev/null 2>&1; then
+    usermod -aG wheel "$SUDO_USER" 2>/dev/null || true
+fi
+
 mkdir -p /usr/share/applications
 cat > /usr/share/applications/sos-settings.desktop << 'EOF'
 [Desktop Entry]

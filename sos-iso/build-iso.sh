@@ -1278,6 +1278,11 @@ fi
 if ! grep -q "^sos " "$ROOTFS/etc/sudoers"; then
     echo "sos ALL=(ALL) NOPASSWD: ALL" >> "$ROOTFS/etc/sudoers"
 fi
+if grep -Eq '^[[:space:]]*#@includedir[[:space:]]+/etc/sudoers\.d' "$ROOTFS/etc/sudoers"; then
+    sed -i -E 's/^[[:space:]]*#(@includedir[[:space:]]+\/etc\/sudoers\.d)/\1/' "$ROOTFS/etc/sudoers"
+elif ! grep -Eq '^[[:space:]]*@includedir[[:space:]]+/etc/sudoers\.d' "$ROOTFS/etc/sudoers"; then
+    echo '@includedir /etc/sudoers.d' >> "$ROOTFS/etc/sudoers"
+fi
 chmod 440 "$ROOTFS/etc/sudoers"
 
 mkdir -p "$ROOTFS/etc/sudoers.d"
@@ -1286,6 +1291,21 @@ cat > "$ROOTFS/etc/sudoers.d/sos-wheel" << 'EOF'
 %wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
 EOF
 chmod 440 "$ROOTFS/etc/sudoers.d/sos-wheel"
+
+# Verificar tzdata y fijar zona horaria y convención RTC UTC por defecto
+DEFAULT_TZ="${SOS_DEFAULT_TZ:-Europe/Madrid}"
+if [ ! -f "$ROOTFS/usr/share/zoneinfo/$DEFAULT_TZ" ]; then
+    echo "[ERROR] Falta /usr/share/zoneinfo/$DEFAULT_TZ en el rootfs (tzdata ausente o incompleto)." >&2
+    exit 1
+fi
+ln -sf "../usr/share/zoneinfo/$DEFAULT_TZ" "$ROOTFS/etc/localtime"
+echo "$DEFAULT_TZ" > "$ROOTFS/etc/timezone"
+mkdir -p "$ROOTFS/etc/sysconfig"
+cat > "$ROOTFS/etc/sysconfig/clock" << 'EOF'
+UTC=1
+CLOCKPARAMS=
+EOF
+chmod 644 "$ROOTFS/etc/timezone" "$ROOTFS/etc/sysconfig/clock"
 
 # Limpiar artefactos sobrantes en /boot, /logs y tests de Python que inflan innecesariamente el squashfs (>4 GiB)
 rm -rf "$ROOTFS/logs" "$ROOTFS/usr/lib/python3.13/test" 2>/dev/null || true

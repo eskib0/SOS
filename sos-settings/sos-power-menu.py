@@ -27,6 +27,7 @@ from gi.repository import Gdk, GLib, Gtk
 
 CONFIG_PATH = Path.home() / ".config" / "mykos-sos" / "panel.json"
 PID_FILE = Path(f"/tmp/sos-power-menu-{os.getuid()}.pid")
+POWER_LOG = Path.home() / ".cache" / "sos-power.log"
 
 DEFAULT_POWER_OPTIONS = {
     "lock": True,
@@ -118,6 +119,43 @@ def get_uptime_text():
         return "Sesión activa"
 
 
+def _log_power(message):
+    try:
+        POWER_LOG.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with POWER_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {message}\n")
+    except Exception:
+        pass
+
+
+def _notify_power_error(title, body):
+    _log_power(f"ERROR {title}: {body}")
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-u", "critical", "-i", "dialog-error", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        dlg = Gtk.MessageDialog(
+            flags=0,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dlg.format_secondary_text(body)
+        dlg.run()
+        dlg.destroy()
+    except Exception:
+        pass
+
+
 def run_detached(candidates):
     for cmd in candidates:
         if shutil.which(cmd[0]):
@@ -129,9 +167,47 @@ def run_detached(candidates):
                     start_new_session=True,
                 )
                 return True
-            except Exception:
+            except Exception as exc:
+                _log_power(f"run_detached fallo en {cmd!r}: {exc}")
                 continue
     return False
+
+
+def run_power_candidates(candidates, action_label="Acción de energía", timeout=8):
+    """Prueba cada candidato en orden esperando su salida; si todos fallan, registra y notifica."""
+    errors = []
+    for cmd in candidates:
+        if not cmd or not shutil.which(cmd[0]):
+            errors.append(f"{cmd[0] if cmd else '?'}: no encontrado")
+            continue
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if res.returncode == 0:
+                _log_power(f"OK {action_label}: {' '.join(cmd)}")
+                return True, ""
+            detail = (res.stderr or res.stdout or "").strip().splitlines()
+            short = detail[-1] if detail else f"código {res.returncode}"
+            errors.append(f"{' '.join(cmd)} -> rc={res.returncode} ({short})")
+            _log_power(f"FAIL {action_label}: {' '.join(cmd)} rc={res.returncode} stderr={res.stderr!r}")
+        except subprocess.TimeoutExpired:
+            # Si poweroff/reboot/suspend ya está deteniendo o congelando el sistema, el timeout es esperable.
+            _log_power(f"TIMEOUT (en curso) {action_label}: {' '.join(cmd)}")
+            return True, ""
+        except Exception as exc:
+            errors.append(f"{' '.join(cmd)} -> {exc}")
+            _log_power(f"EXC {action_label}: {' '.join(cmd)}: {exc}")
+
+    summary = errors[-1] if errors else "Ningún comando disponible"
+    _notify_power_error(
+        f"No se pudo {action_label}",
+        f"{summary}\nConsulta {POWER_LOG} para más detalles.",
+    )
+    return False, summary
 
 
 def toggle_existing_instance():
@@ -530,36 +606,68 @@ class PowerMenuWindow(Gtk.Window):
 
     def _act_suspend(self):
         self.close()
-        run_detached([
-            ["sudo", "-n", "/usr/local/bin/sos-power-helper", "suspend"],
-            ["/usr/local/bin/sos-power-helper", "suspend"],
-        ])
+        # Bloquear la sesión antes de suspender para no volver con el escritorio abierto
+        if run_detached([
+            ["/usr/local/bin/sos-login", "--lock"],
+            ["sos-login", "--lock"],
+        ]):
+            time.sleep(0.35)
+        run_power_candidates(
+            [
+                ["sudo", "-n", "/usr/local/bin/sos-power-helper", "suspend"],
+                ["/usr/local/bin/sos-power-helper", "suspend"],
+            ],
+            action_label="suspender el equipo",
+            timeout=10,
+        )
 
     def _act_restart(self):
         self.close()
-        try:
-            Path(f"/tmp/.sos-logout-{os.getuid()}").write_text("1\n", encoding="utf-8")
-        except Exception:
-            pass
-        run_detached([
-            ["sudo", "-n", "/usr/local/bin/sos-power-helper", "reboot"],
-            ["sudo", "-n", "/sbin/reboot"],
-            ["sudo", "-n", "/sbin/shutdown", "-r", "now"],
-            ["/sbin/reboot"],
-        ])
+        marker = Path(f"/tmp/.sos-logout-{os.getuid()}")
+        ok, _ = run_power_candidates(
+            [
+                ["sudo", "-n", "/usr/local/bin/sos-power-helper", "reboot"],
+                ["sudo", "-n", "/sbin/reboot"],
+                ["sudo", "-n", "/sbin/shutdown", "-r", "now"],
+                ["/sbin/reboot"],
+            ],
+            action_label="reiniciar el equipo",
+            timeout=8,
+        )
+        if ok:
+            try:
+                marker.write_text("1\n", encoding="utf-8")
+            except Exception:
+                pass
+        else:
+            try:
+                marker.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _act_shutdown(self):
         self.close()
-        try:
-            Path(f"/tmp/.sos-logout-{os.getuid()}").write_text("1\n", encoding="utf-8")
-        except Exception:
-            pass
-        run_detached([
-            ["sudo", "-n", "/usr/local/bin/sos-power-helper", "poweroff"],
-            ["sudo", "-n", "/sbin/poweroff"],
-            ["sudo", "-n", "/sbin/shutdown", "-h", "now"],
-            ["/sbin/poweroff"],
-        ])
+        marker = Path(f"/tmp/.sos-logout-{os.getuid()}")
+        ok, _ = run_power_candidates(
+            [
+                ["sudo", "-n", "/usr/local/bin/sos-power-helper", "poweroff"],
+                ["sudo", "-n", "/sbin/poweroff"],
+                ["sudo", "-n", "/sbin/shutdown", "-h", "now"],
+                ["/sbin/poweroff"],
+            ],
+            action_label="apagar el equipo",
+            timeout=8,
+        )
+        if ok:
+            try:
+                marker.write_text("1\n", encoding="utf-8")
+            except Exception:
+                pass
+        else:
+            try:
+                marker.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def _act_open_settings(self, *_args):
         self.close()

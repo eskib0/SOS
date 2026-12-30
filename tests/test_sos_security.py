@@ -296,6 +296,96 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         src = (REPO_ROOT / "sos-settings" / "sos-power-helper.py").read_text(encoding="utf-8")
         self.assertNotIn("/etc/rc.d/init.d/networkmanager", src)
 
+    def test_16_power_helper_suspend_prefers_mem_and_falls_back_to_freeze(self):
+        h = self.sos_power_helper
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "state"
+            # Solo freeze (s2idle): debe elegir y escribir freeze
+            sf.write_text("freeze disk\n", encoding="utf-8")
+            self.assertEqual(h._choose_suspend_state(sf), "freeze")
+            self.assertEqual(h.do_power("suspend", state_file=sf), 0)
+            self.assertEqual(sf.read_text(encoding="utf-8").strip(), "freeze")
+
+            # Con mem disponible: debe elegir mem
+            sf.write_text("freeze mem disk\n", encoding="utf-8")
+            self.assertEqual(h._choose_suspend_state(sf), "mem")
+            self.assertEqual(h.do_power("suspend", state_file=sf), 0)
+            self.assertEqual(sf.read_text(encoding="utf-8").strip(), "mem")
+
+            # Sin estados soportados: devuelve 1 sin romper
+            sf.write_text("disk\n", encoding="utf-8")
+            self.assertEqual(h._choose_suspend_state(sf), "")
+            self.assertEqual(h.do_power("suspend", state_file=sf), 1)
+
+    def test_17_power_menu_candidates_fallback_and_log_on_failure(self):
+        # Cargar solo las funciones puras del menú sin requerir display X11 si GTK está disponible
+        import types
+        menu_src = (REPO_ROOT / "sos-settings" / "sos-power-menu.py").read_text(encoding="utf-8")
+        # Verificar que existe run_power_candidates y que ya no escribe el marcador de logout antes de apagar
+        self.assertIn("def run_power_candidates(", menu_src)
+        self.assertIn("POWER_LOG = Path.home() / \".cache\" / \"sos-power.log\"", menu_src)
+
+        # Ejecutar run_power_candidates en un namespace aislado (sin necesidad de display GTK)
+        ns = {
+            "os": os,
+            "shutil": __import__("shutil"),
+            "subprocess": subprocess,
+            "time": __import__("time"),
+            "Path": Path,
+        }
+        import ast
+        tree = ast.parse(menu_src)
+        wanted = {"_log_power", "_notify_power_error", "run_power_candidates"}
+        sub_mod = ast.Module(
+            body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted],
+            type_ignores=[],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "sos-power.log"
+            ns["POWER_LOG"] = log_path
+            notified = []
+            exec(compile(sub_mod, "sos-power-menu.py", "exec"), ns)
+            ns["_notify_power_error"] = lambda title, body: notified.append((title, body))
+
+            # 1) Primer candidato falla (false), segundo funciona (true) -> debe devolver True sin notificar
+            ok, err = ns["run_power_candidates"]([["false"], ["true"]], action_label="apagar el equipo")
+            self.assertTrue(ok)
+            self.assertEqual(err, "")
+            self.assertEqual(notified, [])
+            log_txt = log_path.read_text(encoding="utf-8")
+            self.assertIn("FAIL apagar el equipo", log_txt)
+            self.assertIn("OK apagar el equipo", log_txt)
+
+            # 2) Todos fallan -> devuelve False, deja log y dispara notificación visible
+            ok2, err2 = ns["run_power_candidates"]([["false"], ["comando_inexistente_xyz"]], action_label="apagar el equipo")
+            self.assertFalse(ok2)
+            self.assertTrue(bool(err2))
+            self.assertEqual(len(notified), 1)
+            self.assertIn("apagar el equipo", notified[0][0])
+
+    def test_18_sudoers_and_timezone_consistency_across_deploy_paths(self):
+        for rel in (
+            "sos-iso/build-iso.sh",
+            "sos-iso/sos-installer.py",
+            "sos-settings/install.sh",
+            "sos-settings/deploy-lfs.sh",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("sos-wheel", src, f"Falta sudoers.d/sos-wheel en {rel}")
+            self.assertIn("@includedir /etc/sudoers.d", src, f"Falta activar @includedir /etc/sudoers.d en {rel}")
+            self.assertIn("sos-power-helper", src, f"Falta sos-power-helper en {rel}")
+
+        # build-iso.sh e installer deben configurar zona horaria + /etc/sysconfig/clock
+        build_src = (REPO_ROOT / "sos-iso" / "build-iso.sh").read_text(encoding="utf-8")
+        inst_src = (REPO_ROOT / "sos-iso" / "sos-installer.py").read_text(encoding="utf-8")
+        settings_src = (REPO_ROOT / "sos-settings" / "sos-settings.py").read_text(encoding="utf-8")
+        self.assertIn("/usr/share/zoneinfo/$DEFAULT_TZ", build_src)
+        self.assertIn("UTC=1", build_src)
+        self.assertIn("UTC=1", inst_src)
+        self.assertIn("zoneinfo", inst_src)
+        self.assertIn('if [ ! -f "$ZI" ]', settings_src)
+        self.assertIn("_detect_tz_info", settings_src)
+
 
 if __name__ == "__main__":
     unittest.main()

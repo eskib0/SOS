@@ -420,7 +420,20 @@ def usb_scan() -> int:
     return 0
 
 
-def do_power(action: str) -> int:
+def _choose_suspend_state(state_file: Path = Path("/sys/power/state")) -> str:
+    if not state_file.exists():
+        return ""
+    try:
+        available = state_file.read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
+        return ""
+    for pref in ("mem", "freeze", "standby"):
+        if pref in available:
+            return pref
+    return ""
+
+
+def do_power(action: str, state_file: Path = Path("/sys/power/state")) -> int:
     try:
         os.sync()
     except Exception:
@@ -432,6 +445,7 @@ def do_power(action: str) -> int:
                 r = subprocess.run(cmd)
                 if r.returncode == 0:
                     return 0
+        print("sos-power-helper: ningun comando de apagado tuvo exito", file=sys.stderr)
         return 1
 
     if action == "reboot":
@@ -440,17 +454,29 @@ def do_power(action: str) -> int:
                 r = subprocess.run(cmd)
                 if r.returncode == 0:
                     return 0
+        print("sos-power-helper: ningun comando de reinicio tuvo exito", file=sys.stderr)
         return 1
 
     if action == "suspend":
-        state_file = Path("/sys/power/state")
-        if state_file.exists():
-            try:
-                state_file.write_text("mem\n", encoding="utf-8")
-                return 0
-            except OSError:
-                return 1
-        return 1
+        target_state = _choose_suspend_state(state_file)
+        if not target_state:
+            print("sos-power-helper: el kernel no expone estados de suspension (mem/freeze) en /sys/power/state", file=sys.stderr)
+            return 1
+        try:
+            state_file.write_text(f"{target_state}\n", encoding="utf-8")
+            return 0
+        except OSError as exc:
+            # Si 'mem' falla con EINVAL/EOPNOTSUPP en equipos modernos s2idle, reintentar con 'freeze'
+            if target_state == "mem":
+                try:
+                    available = state_file.read_text(encoding="utf-8", errors="replace").split()
+                    if "freeze" in available:
+                        state_file.write_text("freeze\n", encoding="utf-8")
+                        return 0
+                except OSError:
+                    pass
+            print(f"sos-power-helper: no se pudo suspender ({target_state}): {exc}", file=sys.stderr)
+            return 1
 
     return 2
 

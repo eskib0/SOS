@@ -580,11 +580,24 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
             live_marker.unlink()
         sudoers_file = mnt / "etc" / "sudoers"
         if sudoers_file.exists():
-            lines = [
-                ln for ln in sudoers_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                if not ln.startswith("sos ")
-            ]
+            os.chmod(sudoers_file, 0o640)
+            lines = []
+            has_includedir = False
+            for ln in sudoers_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.startswith("sos "):
+                    continue
+                stripped = ln.strip()
+                if stripped.startswith("#@includedir /etc/sudoers.d") or stripped.startswith("#includedir /etc/sudoers.d"):
+                    lines.append("@includedir /etc/sudoers.d")
+                    has_includedir = True
+                else:
+                    if stripped.startswith("@includedir /etc/sudoers.d"):
+                        has_includedir = True
+                    lines.append(ln)
+            if not has_includedir:
+                lines.append("@includedir /etc/sudoers.d")
             sudoers_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.chmod(sudoers_file, 0o440)
 
         # Asegurar sudo y energía para grupo wheel en el disco instalado
         wheel_sudo = mnt / "etc" / "sudoers.d" / "sos-wheel"
@@ -595,6 +608,23 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
             encoding="utf-8",
         )
         os.chmod(wheel_sudo, 0o440)
+
+        # Configurar zona horaria y convención RTC UTC en el disco instalado
+        tz_name = "Europe/Madrid"
+        live_tz = Path("/etc/timezone")
+        if live_tz.is_file():
+            cand_tz = live_tz.read_text(encoding="utf-8", errors="replace").strip()
+            if cand_tz and (mnt / "usr" / "share" / "zoneinfo" / cand_tz).is_file():
+                tz_name = cand_tz
+        if (mnt / "usr" / "share" / "zoneinfo" / tz_name).is_file():
+            lt_dst = mnt / "etc" / "localtime"
+            if lt_dst.exists() or lt_dst.is_symlink():
+                lt_dst.unlink()
+            lt_dst.symlink_to(f"../usr/share/zoneinfo/{tz_name}")
+            (mnt / "etc" / "timezone").write_text(tz_name + "\n", encoding="utf-8")
+        sysconfig_dir = mnt / "etc" / "sysconfig"
+        sysconfig_dir.mkdir(parents=True, exist_ok=True)
+        (sysconfig_dir / "clock").write_text("UTC=1\nCLOCKPARAMS=\n", encoding="utf-8")
 
         # Activar pantalla gráfica de inicio de sesión (sos-dm) en el sistema instalado
         inittab_file = mnt / "etc" / "inittab"
