@@ -386,6 +386,115 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         self.assertIn('if [ ! -f "$ZI" ]', settings_src)
         self.assertIn("_detect_tz_info", settings_src)
 
+    def test_19_grub_defaults_to_kms_native_without_nomodeset(self):
+        import re as _re
+        for rel in ("sos-iso/build-iso.sh", "sos-iso/sos-installer.py"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            m = _re.search(r'menuentry\s+"([^"]+)"\s*\{\s*\\?n?\s*([^\n]+)', src)
+            self.assertIsNotNone(m, f"No se encontró primer menuentry en {rel}")
+            first_title = m.group(1)
+            self.assertIn("KMS", first_title, f"La opción 0 de GRUB en {rel} debe ser KMS Nativo, es: {first_title}")
+            # El primer bloque menuentry no debe llevar nomodeset
+            start = src.find(m.group(0))
+            end = src.find("}", start)
+            first_block = src[start:end]
+            self.assertNotIn("nomodeset", first_block, f"La opción 0 de GRUB en {rel} no debe incluir nomodeset")
+
+    def test_20_display_multimonitor_and_audio_output_parsers(self):
+        import ast
+        import re as _re
+        settings_src = (REPO_ROOT / "sos-settings" / "sos-settings.py").read_text(encoding="utf-8")
+        tree = ast.parse(settings_src)
+
+        def _extract_static(cls_name, method_name):
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                            mod = ast.Module(body=[item], type_ignores=[])
+                            ns = {"re": _re}
+                            exec(compile(mod, "sos-settings.py", "exec"), ns)
+                            return ns[method_name]
+            raise AssertionError(f"No existe {cls_name}.{method_name}")
+
+        parse_xrandr = _extract_static("DisplayPanel", "parse_xrandr_query")
+        build_mm = _extract_static("DisplayPanel", "build_multimonitor_command")
+        parse_sinks = _extract_static("SoundPanel", "parse_pactl_sinks")
+        parse_cards = _extract_static("SoundPanel", "parse_pactl_cards")
+        parse_wpctl = _extract_static("SoundPanel", "parse_wpctl_sinks")
+
+        sample_xrandr = (
+            "Screen 0: minimum 320 x 200, current 3840 x 1080, maximum 16384 x 16384\n"
+            "eDP-1 connected primary 1920x1080+0+0 (normal left inverted right)\n"
+            "   1920x1080     60.00*+  48.00\n"
+            "   1280x720      60.00\n"
+            "HDMI-1 connected 1920x1080+1920+0 left (normal left inverted right)\n"
+            "   1920x1080     60.00*+\n"
+            "   1280x720      60.00\n"
+            "DP-1 disconnected\n"
+        )
+        parsed = parse_xrandr(sample_xrandr)
+        self.assertEqual(parsed["primary"], "eDP-1")
+        self.assertEqual(list(parsed["outputs"].keys()), ["eDP-1", "HDMI-1"])
+        self.assertEqual(parsed["active_modes"]["HDMI-1"], "1920x1080")
+        self.assertEqual(parsed["active_rotations"]["HDMI-1"], "left")
+
+        cmd_hdmi_primary = build_mm(
+            parsed["outputs"], "HDMI-1", "1920x1080", "normal", True, True, "extend_right", parsed["active_modes"]
+        )
+        self.assertIn("--primary", cmd_hdmi_primary)
+        self.assertIn("--right-of", cmd_hdmi_primary)
+        self.assertIn("eDP-1", cmd_hdmi_primary)
+
+        cmd_single = build_mm(
+            parsed["outputs"], "HDMI-1", "1920x1080", "normal", True, True, "single", parsed["active_modes"]
+        )
+        self.assertIn("--off", cmd_single)
+
+        sample_sinks = (
+            "Sink #42\n"
+            "\tState: SUSPENDED\n"
+            "\tName: alsa_output.pci-0000_00_1f.3.analog-stereo\n"
+            "\tDescription: Built-in Audio Analog Stereo\n"
+            "Sink #55\n"
+            "\tState: RUNNING\n"
+            "\tName: alsa_output.pci-0000_01_00.1.hdmi-stereo\n"
+            "\tDescription: HDMI / DisplayPort Monitor\n"
+        )
+        sinks = parse_sinks(sample_sinks)
+        self.assertEqual(len(sinks), 2)
+        self.assertEqual(sinks[1]["name"], "alsa_output.pci-0000_01_00.1.hdmi-stereo")
+        self.assertIn("HDMI", sinks[1]["description"])
+
+        sample_cards = (
+            "Card #38\n"
+            "\tName: alsa_card.pci-0000_00_1f.3\n"
+            "\tProperties:\n"
+            '\t\tdevice.description = "Audio Interno"\n'
+            "\tProfiles:\n"
+            "\t\toutput:analog-stereo: Analog Stereo Output (sinks: 1, available: yes)\n"
+            "\t\toutput:hdmi-stereo: Digital Stereo (HDMI) Output (sinks: 1, available: yes)\n"
+            "\t\toutput:hdmi-stereo-extra1: HDMI 2 (sinks: 1, available: no)\n"
+            "\tActive Profile: output:analog-stereo\n"
+        )
+        cards = parse_cards(sample_cards)
+        self.assertEqual(len(cards), 1)
+        prof_ids = [p[0] for p in cards[0]["profiles"]]
+        self.assertIn("output:hdmi-stereo", prof_ids)
+        self.assertNotIn("output:hdmi-stereo-extra1", prof_ids)
+
+        sample_wpctl = (
+            "Audio\n"
+            " ├─ Devices:\n"
+            " ├─ Sinks:\n"
+            " │      45. Built-in Audio Analog Stereo [vol: 0.75]\n"
+            " │  *   52. HDMI / DisplayPort Audio [vol: 0.80]\n"
+            " ├─ Sources:\n"
+        )
+        wsinks, wdef = parse_wpctl(sample_wpctl)
+        self.assertEqual(wdef, "52")
+        self.assertEqual(len(wsinks), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

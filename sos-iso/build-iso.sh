@@ -1505,23 +1505,23 @@ if loadfont unicode ; then
 $GRUB_BG_LINE
 fi
 
-menuentry "MyKOS SOS 13.0 — Iniciar Sistema Live" {
+menuentry "MyKOS SOS 13.0 — Iniciar Sistema Live (KMS Nativo)" {
+    linux /live/vmlinuz-sos console=tty0 quiet
+    initrd /live/initramfs-live.img
+}
+
+menuentry "MyKOS SOS 13.0 — Modo Framebuffer Seguro (nomodeset)" {
     linux /live/vmlinuz-sos console=tty0 nomodeset modprobe.blacklist=nouveau nouveau.modeset=0 quiet
     initrd /live/initramfs-live.img
 }
 
 menuentry "MyKOS SOS 13.0 — Modo Detallado (Verbose)" {
-    linux /live/vmlinuz-sos console=tty0 nomodeset modprobe.blacklist=nouveau nouveau.modeset=0
+    linux /live/vmlinuz-sos console=tty0
     initrd /live/initramfs-live.img
 }
 
 menuentry "MyKOS SOS 13.0 — Modo Seguro (Sin Wi-Fi / BT)" {
     linux /live/vmlinuz-sos console=tty0 nomodeset modprobe.blacklist=nouveau,btusb,bluetooth,iwlwifi,rtw88_pci,rtw89_pci,mt7921e,ath10k_pci,brcmfmac nouveau.modeset=0 pci=noaer
-    initrd /live/initramfs-live.img
-}
-
-menuentry "MyKOS SOS 13.0 — Modo KMS Nativo (Sin nomodeset)" {
-    linux /live/vmlinuz-sos console=tty0
     initrd /live/initramfs-live.img
 }
 EOF

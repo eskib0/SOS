@@ -2744,9 +2744,9 @@ class DisplayPanel(BasePanel):
     panel_id = "display"
     category = "HARDWARE"
     title = "Pantallas"
-    subtitle = "Resolución, orientación y escala de los monitores conectados (xrandr)."
+    subtitle = "Pantalla principal, disposición multi-monitor (HDMI/DP), resolución, orientación y escala (xrandr)."
     icon_name = "video-display-symbolic"
-    keywords = "pantalla monitor resolucion xrandr escala rotacion brillo grub nomodeset framebuffer kms"
+    keywords = "pantalla monitor resolucion xrandr escala rotacion brillo grub nomodeset framebuffer kms hdmi principal duplicar extender"
 
     GRUB_RESOLUTIONS = [
         "1920x1080",
@@ -2769,6 +2769,116 @@ class DisplayPanel(BasePanel):
         ("200", "200% (HiDPI · 192 DPI)", 192, 48, 68, 42),
     ]
 
+    LAYOUT_MODES = [
+        ("single", "Solo esta pantalla (apagar las demás)"),
+        ("extend_right", "Extender a la derecha de la otra pantalla"),
+        ("extend_left", "Extender a la izquierda de la otra pantalla"),
+        ("extend_above", "Extender arriba de la otra pantalla"),
+        ("mirror", "Duplicar pantallas (misma imagen)"),
+    ]
+
+    @staticmethod
+    def parse_xrandr_query(raw_text: str) -> dict:
+        """Parsea la salida de `xrandr --query` extrayendo monitores, modos, estado activo, rotación y primario."""
+        outputs = {}
+        active_modes = {}
+        active_rotations = {}
+        primary_output = ""
+        current = None
+        for line in (raw_text or "").splitlines():
+            m = re.match(
+                r"^(\S+)\s+connected\s+(primary\s+)?(?:(\d+x\d+)\+(\d+)\+(\d+)\s+)?(left|right|inverted)?",
+                line,
+            )
+            if m:
+                current = m.group(1)
+                outputs[current] = []
+                if m.group(2):
+                    primary_output = current
+                if m.group(3):
+                    active_modes[current] = m.group(3)
+                active_rotations[current] = m.group(6) or "normal"
+            elif current and line.startswith("   "):
+                mode_m = re.match(r"^\s+(\d+x\d+)\s+.*?\*", line)
+                any_m = re.match(r"^\s+(\d+x\d+)", line)
+                if any_m:
+                    res = any_m.group(1)
+                    if res not in outputs[current]:
+                        outputs[current].append(res)
+                    if mode_m:
+                        active_modes[current] = res
+            elif not line.startswith(" "):
+                current = None
+        return {
+            "outputs": outputs,
+            "active_modes": active_modes,
+            "active_rotations": active_rotations,
+            "primary": primary_output,
+        }
+
+    @staticmethod
+    def build_multimonitor_command(
+        outputs: dict,
+        selected: str,
+        mode: str,
+        rot: str,
+        enabled: bool,
+        make_primary: bool,
+        layout: str,
+        active_modes: dict,
+    ) -> list[str]:
+        """Construye una invocación atómica de `xrandr` para 1 o varios monitores sin usar --scale < 1."""
+        cmd = ["xrandr"]
+        others = [name for name in outputs.keys() if name != selected]
+
+        if not enabled and others:
+            cmd += ["--output", selected, "--off"]
+            fallback = others[0]
+            fb_mode = active_modes.get(fallback) or (outputs[fallback][0] if outputs.get(fallback) else "")
+            cmd += ["--output", fallback]
+            if fb_mode:
+                cmd += ["--mode", fb_mode]
+            else:
+                cmd += ["--auto"]
+            cmd += ["--primary", "--scale", "1x1"]
+            return cmd
+
+        cmd += ["--output", selected, "--mode", mode, "--rotate", rot, "--scale", "1x1"]
+        if make_primary or not others or layout == "single":
+            cmd += ["--primary"]
+
+        if not others:
+            return cmd
+
+        ref = others[0]
+        ref_mode = active_modes.get(ref) or (outputs[ref][0] if outputs.get(ref) else "")
+        if layout == "single":
+            for other in others:
+                cmd += ["--output", other, "--off"]
+        elif layout == "mirror":
+            common = [m for m in outputs.get(selected, []) if m in outputs.get(ref, [])]
+            mirror_mode = mode if mode in common else (common[0] if common else ref_mode)
+            cmd += ["--output", ref]
+            if mirror_mode:
+                cmd += ["--mode", mirror_mode]
+            else:
+                cmd += ["--auto"]
+            cmd += ["--same-as", selected, "--scale", "1x1"]
+        elif layout in ("extend_right", "extend_left", "extend_above"):
+            rel_flag = {
+                "extend_right": "--right-of",
+                "extend_left": "--left-of",
+                "extend_above": "--above",
+            }[layout]
+            cmd += ["--output", ref]
+            if ref_mode:
+                cmd += ["--mode", ref_mode]
+            else:
+                cmd += ["--auto"]
+            cmd += ["--scale", "1x1"]
+            cmd += ["--output", selected, rel_flag, ref]
+        return cmd
+
     def build(self):
         self.fb_warn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.fb_warn_box.get_style_context().add_class("sos-warn-box")
@@ -2784,11 +2894,49 @@ class DisplayPanel(BasePanel):
         self.fb_warn_box.set_no_show_all(True)
         self.body.pack_start(self.fb_warn_box, False, False, 6)
 
-        card = make_card("Configuración de pantalla")
+        card = make_card("Configuración de pantallas")
+
+        self.monitors_summary_lbl = Gtk.Label(label="Detectando monitores conectados...")
+        self.monitors_summary_lbl.set_xalign(0)
+        self.monitors_summary_lbl.set_line_wrap(True)
+        self.monitors_summary_lbl.get_style_context().add_class("sos-muted")
+        card.pack_start(self.monitors_summary_lbl, False, False, 2)
 
         self.output_combo = Gtk.ComboBoxText()
         self.output_combo.connect("changed", self.on_output_changed)
-        card.pack_start(make_setting_row("Monitor", "Salida de vídeo conectada", self.output_combo), False, False, 0)
+        card.pack_start(make_setting_row("Monitor seleccionado", "Elige la pantalla a configurar (interna, HDMI, DP, VGA)", self.output_combo), False, False, 0)
+
+        self.primary_switch = Gtk.Switch()
+        card.pack_start(
+            make_setting_row(
+                "Pantalla principal (por defecto)",
+                "Muestra aquí la barra de tareas, notificaciones y ventanas nuevas",
+                self.primary_switch,
+            ),
+            False, False, 0,
+        )
+
+        self.enabled_switch = Gtk.Switch()
+        self.enabled_switch.set_active(True)
+        card.pack_start(
+            make_setting_row(
+                "Pantalla activa",
+                "Activa o apaga esta salida de vídeo (requiere otro monitor conectado para apagarla)",
+                self.enabled_switch,
+            ),
+            False, False, 0,
+        )
+
+        self.layout_combo = Gtk.ComboBoxText()
+        for lid, lname in self.LAYOUT_MODES:
+            self.layout_combo.append(lid, lname)
+        self.layout_combo.set_active_id("extend_right")
+        self.layout_row = make_setting_row(
+            "Disposición multi-monitor",
+            "Cómo combinar esta pantalla con el resto de monitores conectados",
+            self.layout_combo,
+        )
+        card.pack_start(self.layout_row, False, False, 0)
 
         self.mode_combo = Gtk.ComboBoxText()
         card.pack_start(make_setting_row("Resolución", "Tamaño de pantalla disponible", self.mode_combo), False, False, 0)
@@ -2842,13 +2990,13 @@ class DisplayPanel(BasePanel):
         )
 
         self.grub_mode_combo = Gtk.ComboBoxText()
+        self.grub_mode_combo.append("kms", "Modo KMS Nativo (Sin nomodeset · Recomendado)")
         self.grub_mode_combo.append("framebuffer", "Framebuffer seguro (nomodeset)")
-        self.grub_mode_combo.append("kms", "Modo KMS Nativo (Sin nomodeset)")
-        self.grub_mode_combo.set_active_id("framebuffer")
+        self.grub_mode_combo.set_active_id("kms")
         self.grub_card.pack_start(
             make_setting_row(
                 "Modo gráfico de arranque",
-                "Usa KMS Nativo para aceleración DRM y múltiples resoluciones xrandr en disco instalado",
+                "Usa KMS Nativo por defecto para aceleración DRM, HDMI/DP y múltiples resoluciones xrandr",
                 self.grub_mode_combo,
             ),
             False, False, 0,
@@ -2867,6 +3015,9 @@ class DisplayPanel(BasePanel):
         self.body.pack_start(self.grub_card, False, False, 0)
 
         self.outputs = {}
+        self.active_modes = {}
+        self.active_rotations = {}
+        self.primary_output = ""
         self.refresh()
 
     def _is_framebuffer_mode(self):
@@ -2892,11 +3043,15 @@ class DisplayPanel(BasePanel):
                 first_res = m.group(1).split(",")[0].strip()
                 if first_res in self.GRUB_RESOLUTIONS:
                     self.grub_res_combo.set_active_id(first_res)
+            entries = re.findall(r'menuentry\s+"([^"]+)"', txt)
             m_def = re.search(r"^\s*set\s+default=(\d+)", txt, re.MULTILINE)
-            if m_def and m_def.group(1) == "1":
-                self.grub_mode_combo.set_active_id("kms")
-            elif "nomodeset" not in txt.splitlines()[0:30]:
-                pass
+            def_idx = int(m_def.group(1)) if m_def else 0
+            if 0 <= def_idx < len(entries):
+                title = entries[def_idx].lower()
+                if "kms" in title or "nomodeset" not in title:
+                    self.grub_mode_combo.set_active_id("kms")
+                else:
+                    self.grub_mode_combo.set_active_id("framebuffer")
         except OSError:
             pass
 
@@ -2939,41 +3094,83 @@ class DisplayPanel(BasePanel):
             pass
         return dpi, label
 
+    def _save_display_autostart(self, xrandr_cmd: list[str]):
+        """Persiste la disposición de pantallas en autostart para restaurarla al iniciar sesión."""
+        try:
+            cfg_dir = Path.home() / ".config" / "mykos-sos"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            script_path = cfg_dir / "display-layout.sh"
+            quoted = " ".join(shlex.quote(arg) for arg in xrandr_cmd)
+            script_path.write_text(f"#!/bin/sh\n{quoted}\n", encoding="utf-8")
+            os.chmod(script_path, 0o755)
+            autostart = Path.home() / ".config" / "autostart"
+            autostart.mkdir(parents=True, exist_ok=True)
+            desktop = autostart / "sos-display-layout.desktop"
+            desktop.write_text(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=MyKOS SOS Display Layout\n"
+                f"Exec={script_path}\n"
+                "OnlyShowIn=XFCE;\n"
+                "X-GNOME-Autostart-enabled=true\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
     def refresh(self):
+        prev_selected = self.output_combo.get_active_id()
         self.outputs = {}
         self.active_modes = {}
         self.active_rotations = {}
+        self.primary_output = ""
         self.output_combo.remove_all()
         ok, out, _ = run_cmd(["xrandr", "--query"])
         if ok and out:
-            current = None
-            for line in out.splitlines():
-                m = re.match(r"^(\S+)\s+connected\s+(?:primary\s+)?(?:\d+x\d+\+\d+\+\d+\s+)?(left|right|inverted)?", line)
-                if m:
-                    current = m.group(1)
-                    self.outputs[current] = []
-                    self.active_rotations[current] = m.group(2) or "normal"
-                elif current and line.startswith("   "):
-                    mode_m = re.match(r"^\s+(\d+x\d+)\s+.*?\*", line)
-                    any_m = re.match(r"^\s+(\d+x\d+)", line)
-                    if any_m:
-                        res = any_m.group(1)
-                        if res not in self.outputs[current]:
-                            self.outputs[current].append(res)
-                        if mode_m:
-                            self.active_modes[current] = res
-                elif not line.startswith(" "):
-                    current = None
+            parsed = self.parse_xrandr_query(out)
+            self.outputs = parsed["outputs"]
+            self.active_modes = parsed["active_modes"]
+            self.active_rotations = parsed["active_rotations"]
+            self.primary_output = parsed["primary"]
 
             for out_name in self.outputs:
-                self.output_combo.append(out_name, out_name)
-            if self.outputs:
+                tags = []
+                if out_name == self.primary_output:
+                    tags.append("Principal")
+                if out_name in self.active_modes:
+                    tags.append(self.active_modes[out_name])
+                else:
+                    tags.append("Apagada")
+                label = f"{out_name} ({' · '.join(tags)})"
+                self.output_combo.append(out_name, label)
+
+            if prev_selected and prev_selected in self.outputs:
+                self.output_combo.set_active_id(prev_selected)
+            elif self.primary_output and self.primary_output in self.outputs:
+                self.output_combo.set_active_id(self.primary_output)
+            elif self.outputs:
                 self.output_combo.set_active(0)
+
+        n_conn = len(self.outputs)
+        if n_conn == 0:
+            self.monitors_summary_lbl.set_text("No se detectaron salidas xrandr activas.")
+        elif n_conn == 1:
+            only = next(iter(self.outputs))
+            self.monitors_summary_lbl.set_text(f"1 monitor conectado: {only} (Principal).")
+        else:
+            pri_txt = self.primary_output or "sin asignar"
+            self.monitors_summary_lbl.set_text(
+                f"{n_conn} monitores conectados: {', '.join(self.outputs.keys())} · Principal actual: {pri_txt}."
+            )
 
         self.scale_combo.set_active_id(self._detect_current_scale_id())
 
         is_fb = self._is_framebuffer_mode()
+        has_multi = n_conn > 1
         self.rot_combo.set_sensitive(not is_fb)
+        self.primary_switch.set_sensitive(not is_fb and n_conn >= 1)
+        self.enabled_switch.set_sensitive(not is_fb and has_multi)
+        self.layout_combo.set_sensitive(not is_fb and has_multi)
         if is_fb:
             for ch in self.fb_warn_box.get_children():
                 ch.show_all()
@@ -2981,7 +3178,6 @@ class DisplayPanel(BasePanel):
         else:
             self.fb_warn_box.hide()
 
-        # Mostrar el selector GRUB siempre cuando estamos en Framebuffer (<=1 resolución) o si existe grub.cfg
         show_grub = is_fb or Path("/boot/grub/grub.cfg").exists()
         if show_grub:
             for ch in self.grub_card.get_children():
@@ -3005,6 +3201,8 @@ class DisplayPanel(BasePanel):
         elif modes:
             self.mode_combo.set_active(0)
         self.rot_combo.set_active_id(self.active_rotations.get(out_name, "normal"))
+        self.primary_switch.set_active(out_name == self.primary_output or len(self.outputs) <= 1)
+        self.enabled_switch.set_active(out_name in self.active_modes or len(self.outputs) <= 1)
 
     def on_reset_scale(self, _btn):
         self.scale_combo.set_active_id("100")
@@ -3014,7 +3212,7 @@ class DisplayPanel(BasePanel):
             run_cmd(["xrandr", "--output", out_name, "--scale", "1x1"], timeout=6)
         self.win.notify("Escala de pantalla restablecida al 100% (96 DPI).", "info")
 
-    def _confirm_display_mode_or_revert(self, out_name: str, prev_mode: str, prev_rot: str):
+    def _confirm_display_mode_or_revert(self, out_name: str, prev_mode: str, prev_rot: str, prev_primary: str = ""):
         remaining = [15]
         dlg = Gtk.MessageDialog(
             transient_for=self.win,
@@ -3047,7 +3245,10 @@ class DisplayPanel(BasePanel):
         dlg.destroy()
 
         if resp != Gtk.ResponseType.OK:
-            run_cmd(["xrandr", "--output", out_name, "--mode", prev_mode, "--rotate", prev_rot, "--scale", "1x1"], timeout=8)
+            revert_cmd = ["xrandr", "--output", out_name, "--mode", prev_mode, "--rotate", prev_rot, "--scale", "1x1"]
+            if prev_primary:
+                revert_cmd += ["--output", prev_primary, "--auto", "--primary"]
+            run_cmd(revert_cmd, timeout=8)
             self.refresh()
             self.win.notify(f"Configuración de vídeo revertida a {prev_mode}.", "info")
             return False
@@ -3058,6 +3259,9 @@ class DisplayPanel(BasePanel):
         mode = self.mode_combo.get_active_id()
         rot = self.rot_combo.get_active_id() or "normal"
         scale_id = self.scale_combo.get_active_id() or "100"
+        make_primary = self.primary_switch.get_active()
+        enabled = self.enabled_switch.get_active()
+        layout = self.layout_combo.get_active_id() or "extend_right"
 
         # 1. Aplicar siempre la escala nativa por DPI / panel (nunca usa xrandr --scale < 1 que deja la pantalla negra)
         dpi, scale_label = self._apply_ui_scale_profile(scale_id)
@@ -3069,29 +3273,47 @@ class DisplayPanel(BasePanel):
         is_fb = self._is_framebuffer_mode()
         prev_mode = self.active_modes.get(out_name, mode)
         prev_rot = self.active_rotations.get(out_name, "normal")
-        mode_or_rot_changed = (mode != prev_mode) or (rot != prev_rot)
+        prev_primary = self.primary_output
+        has_multi = len(self.outputs) > 1
+        video_changed = (
+            (mode != prev_mode)
+            or (rot != prev_rot)
+            or (make_primary and out_name != prev_primary)
+            or has_multi
+            or (not enabled)
+        )
 
         # 2. En Framebuffer (nomodeset) o si solo cambió la escala, no reconfigurar el CRTC de vídeo
-        if is_fb or not mode_or_rot_changed:
-            if is_fb and rot != "normal":
+        if is_fb or not video_changed:
+            if is_fb and (rot != "normal" or has_multi):
                 self.rot_combo.set_active_id("normal")
                 self.win.notify(
-                    f"Escala {scale_label} aplicada. Para rotar la pantalla activa abajo el Modo KMS Nativo.",
+                    f"Escala {scale_label} aplicada. Para multi-monitor o rotación activa abajo el Modo KMS Nativo.",
                     "info",
                 )
             else:
                 self.win.notify(f"Escala aplicada con nitidez nativa: {scale_label}.", "info")
             return
 
-        # 3. En KMS, si cambió resolución u orientación, usar siempre --scale 1x1 y diálogo anti-pantalla-negra de 15 s
-        ok, _, err = run_cmd(["xrandr", "--output", out_name, "--mode", mode, "--rotate", rot, "--scale", "1x1"], timeout=8)
+        # 3. En KMS, construir comando xrandr atómico (multi-monitor + primaria + modo + rotación) con diálogo de 15 s
+        xrandr_cmd = self.build_multimonitor_command(
+            self.outputs,
+            out_name,
+            mode,
+            rot,
+            enabled,
+            make_primary,
+            layout,
+            self.active_modes,
+        )
+        ok, _, err = run_cmd(xrandr_cmd, timeout=8)
         if not ok:
-            self.win.notify(f"Error al cambiar modo de vídeo: {err}", "error")
+            self.win.notify(f"Error al cambiar configuración de pantallas: {err}", "error")
             return
-        if self._confirm_display_mode_or_revert(out_name, prev_mode, prev_rot):
-            self.active_modes[out_name] = mode
-            self.active_rotations[out_name] = rot
-            self.win.notify(f"Pantalla {out_name}: {mode} · Escala {scale_label}.", "info")
+        if self._confirm_display_mode_or_revert(out_name, prev_mode, prev_rot, prev_primary):
+            self._save_display_autostart(xrandr_cmd)
+            self.refresh()
+            self.win.notify(f"Pantallas aplicadas ({out_name}: {mode}) y guardadas para próximos inicios.", "info")
 
     def on_switch_kms(self, _btn):
         self.grub_mode_combo.set_active_id("kms")
@@ -3099,7 +3321,7 @@ class DisplayPanel(BasePanel):
 
     def on_apply_grub(self, _btn):
         res = self.grub_res_combo.get_active_id() or "1920x1080"
-        mode = self.grub_mode_combo.get_active_id() or "framebuffer"
+        mode = self.grub_mode_combo.get_active_id() or "kms"
         if not Path("/boot/grub/grub.cfg").exists():
             self.win.notify(
                 "No existe /boot/grub/grub.cfg en esta sesión Live (se genera al instalar en disco con sos-installer).",
@@ -3108,7 +3330,21 @@ class DisplayPanel(BasePanel):
             return
         ordered = [res] + [r for r in self.GRUB_RESOLUTIONS if r != res] + ["auto"]
         gfxmode_line = "set gfxmode=" + ",".join(ordered)
-        default_idx = "1" if mode == "kms" else "0"
+        # Detectar dinámicamente el índice de la entrada KMS y de la entrada Framebuffer en grub.cfg
+        default_idx = "0" if mode == "kms" else "1"
+        try:
+            txt = Path("/boot/grub/grub.cfg").read_text(encoding="utf-8", errors="replace")
+            entries = re.findall(r'menuentry\s+"([^"]+)"', txt)
+            for idx, title in enumerate(entries):
+                tl = title.lower()
+                if mode == "kms" and "kms" in tl:
+                    default_idx = str(idx)
+                    break
+                if mode == "framebuffer" and ("framebuffer" in tl or ("nomodeset" in tl and "seguro" not in tl and "1024" not in tl)):
+                    default_idx = str(idx)
+                    break
+        except OSError:
+            pass
         script = f"""
 set -e
 CFG="/boot/grub/grub.cfg"
@@ -3138,19 +3374,141 @@ class SoundPanel(BasePanel):
     panel_id = "sound"
     category = "HARDWARE"
     title = "Sonido"
-    subtitle = "Volumen maestro y silencio (compatible con PulseAudio, PipeWire y ALSA)."
+    subtitle = "Dispositivo de salida (HDMI, altavoces, auriculares, Bluetooth), perfiles de tarjeta y volumen."
     icon_name = "audio-speakers-symbolic"
-    keywords = "sonido audio volumen altavoces microfono alsa pulseaudio pipewire"
+    keywords = "sonido audio volumen altavoces auriculares hdmi displayport microfono alsa pulseaudio pipewire salida sink perfil"
+
+    @staticmethod
+    def parse_pactl_sinks(raw_text: str) -> list[dict]:
+        """Parsea `pactl list sinks` devolviendo lista de {name, description, state}."""
+        sinks = []
+        current = None
+        for line in (raw_text or "").splitlines():
+            if re.match(r"^Sink #\d+", line):
+                if current and current.get("name"):
+                    sinks.append(current)
+                current = {"name": "", "description": "", "state": ""}
+            elif current is not None:
+                s = line.strip()
+                if s.startswith("Name:"):
+                    current["name"] = s.split(":", 1)[1].strip()
+                elif s.startswith("Description:"):
+                    current["description"] = s.split(":", 1)[1].strip()
+                elif s.startswith("State:"):
+                    current["state"] = s.split(":", 1)[1].strip()
+        if current and current.get("name"):
+            sinks.append(current)
+        return sinks
+
+    @staticmethod
+    def parse_pactl_cards(raw_text: str) -> list[dict]:
+        """Parsea `pactl list cards` devolviendo tarjetas con sus perfiles disponibles (clave para activar HDMI)."""
+        cards = []
+        current = None
+        in_profiles = False
+        for line in (raw_text or "").splitlines():
+            if re.match(r"^Card #\d+", line):
+                if current and current.get("name"):
+                    cards.append(current)
+                current = {"name": "", "description": "", "active_profile": "", "profiles": []}
+                in_profiles = False
+            elif current is not None:
+                stripped = line.strip()
+                if stripped.startswith("Name:"):
+                    current["name"] = stripped.split(":", 1)[1].strip()
+                    in_profiles = False
+                elif stripped.startswith("device.description ="):
+                    current["description"] = stripped.split("=", 1)[1].strip().strip('"')
+                elif stripped == "Profiles:":
+                    in_profiles = True
+                elif stripped.startswith("Active Profile:"):
+                    current["active_profile"] = stripped.split(":", 1)[1].strip()
+                    in_profiles = False
+                elif in_profiles:
+                    if not line.startswith("\t\t") and not line.startswith("        "):
+                        in_profiles = False
+                    else:
+                        pm = re.match(r"^\s*([^\s]+):\s+(.+?)\s*(?:\(sinks:.*)?$", line)
+                        if pm and "available: no" not in line.lower():
+                            pid = pm.group(1).strip()
+                            plabel = pm.group(2).strip()
+                            current["profiles"].append((pid, plabel))
+        if current and current.get("name"):
+            cards.append(current)
+        return cards
+
+    @staticmethod
+    def parse_wpctl_sinks(raw_text: str) -> tuple[list[dict], str]:
+        """Parsea la sección Sinks de `wpctl status` devolviendo (sinks, default_id)."""
+        sinks = []
+        default_id = ""
+        in_audio = False
+        in_sinks = False
+        for line in (raw_text or "").splitlines():
+            if line.startswith("Audio"):
+                in_audio = True
+                continue
+            if in_audio and re.match(r"^[A-Z][a-z]+", line):
+                break
+            if not in_audio:
+                continue
+            if "Sinks:" in line:
+                in_sinks = True
+                continue
+            if in_sinks:
+                if "Sources:" in line or "Filters:" in line or "Streams:" in line or "Devices:" in line:
+                    break
+                m = re.search(r"(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]+\])?$", line)
+                if m:
+                    is_def = bool(m.group(1))
+                    sid = m.group(2).strip()
+                    desc = m.group(3).strip()
+                    sinks.append({"name": sid, "description": desc, "state": "DEFAULT" if is_def else ""})
+                    if is_def:
+                        default_id = sid
+        return sinks, default_id
+
+    @staticmethod
+    def parse_aplay_devices(raw_text: str) -> list[dict]:
+        """Parsea `aplay -l` como respaldo ALSA cuando no corre PipeWire/PulseAudio."""
+        devs = []
+        for line in (raw_text or "").splitlines():
+            m = re.match(r"^card\s+(\d+):\s*[^\[]+\[([^\]]+)\],\s*device\s+(\d+):\s*[^\[]+\[([^\]]+)\]", line)
+            if m:
+                cnum, cname, dnum, dname = m.groups()
+                devs.append({"name": f"plughw:{cnum},{dnum}", "description": f"{cname.strip()} — {dname.strip()}"})
+        return devs
 
     def build(self):
         self.backend = self._detect_backend()
         card = make_card(f"Salida de audio ({self.backend})")
 
+        self._updating = False
+
+        self.sink_combo = Gtk.ComboBoxText()
+        self.sink_combo.connect("changed", self.on_sink_changed)
+        card.pack_start(
+            make_setting_row(
+                "Dispositivo de salida",
+                "Elige altavoces internos, salida HDMI/DisplayPort, auriculares o Bluetooth",
+                self.sink_combo,
+            ),
+            False, False, 0,
+        )
+
+        self.profile_combo = Gtk.ComboBoxText()
+        self.profile_combo.connect("changed", self.on_profile_changed)
+        self.profile_row = make_setting_row(
+            "Perfil de tarjeta (HDMI / Analógico)",
+            "Si tu monitor HDMI no aparece arriba, selecciona aquí su perfil Digital Stereo (HDMI)",
+            self.profile_combo,
+        )
+        card.pack_start(self.profile_row, False, False, 0)
+
         self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
         self.vol_scale.set_size_request(220, -1)
         self.vol_scale.set_value_pos(Gtk.PositionType.RIGHT)
         self.vol_scale.set_value(75)
-        self._updating = False
         self.vol_scale.connect("value-changed", self.on_volume_changed)
         card.pack_start(make_setting_row("Volumen principal", "Nivel de salida general del sistema", self.vol_scale), False, False, 0)
 
@@ -3158,7 +3516,17 @@ class SoundPanel(BasePanel):
         self.mute_switch.connect("notify::active", self.on_mute_toggled)
         card.pack_start(make_setting_row("Silenciar salida", "Corta todo el sonido de forma inmediata", self.mute_switch), False, False, 0)
 
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_test = Gtk.Button(label="Probar sonido")
+        btn_test.connect("clicked", self.on_test_sound)
+        btn_ref = Gtk.Button(label="Detectar dispositivos")
+        btn_ref.connect("clicked", lambda *_: self.refresh())
+        btn_row.pack_end(btn_test, False, False, 0)
+        btn_row.pack_end(btn_ref, False, False, 0)
+        card.pack_start(btn_row, False, False, 6)
+
         self.body.pack_start(card, False, False, 0)
+        self.cards_index = {}
         self.refresh()
 
     def _detect_backend(self):
@@ -3166,13 +3534,71 @@ class SoundPanel(BasePanel):
             ok, _, _ = run_cmd(["pactl", "info"])
             if ok:
                 return "PulseAudio/PipeWire"
+        if shutil.which("wpctl"):
+            ok, out, _ = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+            if ok and "Volume:" in out:
+                return "PipeWire (wpctl)"
         if shutil.which("amixer"):
             return "ALSA"
         return "Sin motor detectado"
 
+    def _refresh_devices(self):
+        self.sink_combo.remove_all()
+        self.profile_combo.remove_all()
+        self.cards_index = {}
+
+        if self.backend == "PulseAudio/PipeWire":
+            ok_d, out_d, _ = run_cmd(["pactl", "get-default-sink"])
+            default_sink = out_d.strip() if ok_d else ""
+            ok_s, out_s, _ = run_cmd(["pactl", "list", "sinks"])
+            sinks = self.parse_pactl_sinks(out_s) if ok_s else []
+            for sk in sinks:
+                label = sk["description"] or sk["name"]
+                self.sink_combo.append(sk["name"], label)
+            if default_sink and any(s["name"] == default_sink for s in sinks):
+                self.sink_combo.set_active_id(default_sink)
+            elif sinks:
+                self.sink_combo.set_active(0)
+
+            ok_c, out_c, _ = run_cmd(["pactl", "list", "cards"])
+            cards = self.parse_pactl_cards(out_c) if ok_c else []
+            active_key = ""
+            for card_item in cards:
+                cname = card_item["name"]
+                cdesc = card_item["description"] or cname
+                for pid, plabel in card_item["profiles"]:
+                    key = f"{cname}||{pid}"
+                    self.cards_index[key] = (cname, pid)
+                    self.profile_combo.append(key, f"{cdesc}: {plabel}")
+                    if pid == card_item["active_profile"] and not active_key:
+                        active_key = key
+            if active_key:
+                self.profile_combo.set_active_id(active_key)
+            self.profile_combo.set_sensitive(bool(self.cards_index))
+        elif self.backend == "PipeWire (wpctl)":
+            ok_w, out_w, _ = run_cmd(["wpctl", "status"])
+            sinks, default_id = self.parse_wpctl_sinks(out_w) if ok_w else ([], "")
+            for sk in sinks:
+                self.sink_combo.append(sk["name"], sk["description"])
+            if default_id:
+                self.sink_combo.set_active_id(default_id)
+            elif sinks:
+                self.sink_combo.set_active(0)
+            self.profile_combo.set_sensitive(False)
+        elif self.backend == "ALSA" and shutil.which("aplay"):
+            ok_a, out_a, _ = run_cmd(["aplay", "-l"])
+            devs = self.parse_aplay_devices(out_a) if ok_a else []
+            for d in devs:
+                self.sink_combo.append(d["name"], d["description"])
+            if devs:
+                self.sink_combo.set_active(0)
+            self.profile_combo.set_sensitive(False)
+
     def refresh(self):
+        self.backend = self._detect_backend()
         self._updating = True
         try:
+            self._refresh_devices()
             if self.backend == "PulseAudio/PipeWire":
                 ok, out, _ = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
                 if ok:
@@ -3182,6 +3608,13 @@ class SoundPanel(BasePanel):
                 ok_m, out_m, _ = run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
                 if ok_m:
                     self.mute_switch.set_active("yes" in out_m.lower())
+            elif self.backend == "PipeWire (wpctl)":
+                ok, out, _ = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+                if ok:
+                    m = re.search(r"Volume:\s*([0-9.]+)", out)
+                    if m:
+                        self.vol_scale.set_value(min(100, int(round(float(m.group(1)) * 100))))
+                    self.mute_switch.set_active("MUTED" in out.upper())
             elif self.backend == "ALSA":
                 ok, out, _ = run_cmd(["amixer", "get", "Master"])
                 if ok:
@@ -3192,12 +3625,96 @@ class SoundPanel(BasePanel):
         finally:
             self._updating = False
 
+    def on_sink_changed(self, combo):
+        if self._updating:
+            return
+        sink_id = combo.get_active_id()
+        if not sink_id:
+            return
+        if self.backend == "PulseAudio/PipeWire":
+            ok, _, err = run_cmd(["pactl", "set-default-sink", sink_id])
+            if ok:
+                # Mover inmediatamente todos los flujos de audio activos (Firefox, reproductores, etc.) a la nueva salida
+                ok_i, out_i, _ = run_cmd(["pactl", "list", "short", "sink-inputs"])
+                if ok_i and out_i:
+                    for ln in out_i.splitlines():
+                        parts = ln.split()
+                        if parts and parts[0].isdigit():
+                            run_cmd(["pactl", "move-sink-input", parts[0], sink_id])
+                self.win.notify(f"Salida de audio cambiada a: {combo.get_active_text()}", "info")
+                self.refresh()
+            else:
+                self.win.notify(f"No se pudo cambiar la salida de audio: {err}", "error")
+        elif self.backend == "PipeWire (wpctl)":
+            ok, _, err = run_cmd(["wpctl", "set-default", sink_id])
+            if ok:
+                self.win.notify(f"Salida de audio cambiada a: {combo.get_active_text()}", "info")
+                self.refresh()
+            else:
+                self.win.notify(f"No se pudo cambiar la salida de audio: {err}", "error")
+        elif self.backend == "ALSA" and sink_id.startswith("plughw:"):
+            m = re.match(r"^plughw:(\d+),(\d+)$", sink_id)
+            if m:
+                cnum, dnum = m.groups()
+                asoundrc = Path.home() / ".asoundrc"
+                try:
+                    asoundrc.write_text(
+                        f"defaults.pcm.card {cnum}\ndefaults.pcm.device {dnum}\ndefaults.ctl.card {cnum}\n",
+                        encoding="utf-8",
+                    )
+                    self.win.notify(f"Salida ALSA predeterminada guardada en ~/.asoundrc ({combo.get_active_text()}).", "info")
+                except OSError as exc:
+                    self.win.notify(f"No se pudo escribir ~/.asoundrc: {exc}", "error")
+
+    def on_profile_changed(self, combo):
+        if self._updating:
+            return
+        key = combo.get_active_id()
+        if not key or key not in self.cards_index:
+            return
+        cname, pid = self.cards_index[key]
+        ok, _, err = run_cmd(["pactl", "set-card-profile", cname, pid])
+        if ok:
+            self.win.notify(f"Perfil de audio aplicado: {pid}", "info")
+            GLib.timeout_add(300, lambda: (self.refresh(), False)[1])
+        else:
+            self.win.notify(f"No se pudo cambiar el perfil de tarjeta: {err}", "error")
+
+    def on_test_sound(self, _btn):
+        if shutil.which("speaker-test"):
+            subprocess.Popen(
+                ["speaker-test", "-t", "sine", "-f", "660", "-l", "1"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.win.notify("Reproduciendo tono de prueba en la salida activa...", "info")
+        elif shutil.which("paplay"):
+            for wav in (
+                "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                "/usr/share/sounds/alsa/Front_Center.wav",
+            ):
+                if Path(wav).exists():
+                    subprocess.Popen(
+                        ["paplay", wav],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    self.win.notify("Reproduciendo sonido de prueba...", "info")
+                    return
+            self.win.notify("No se encontró un archivo de sonido de prueba.", "warning")
+        else:
+            self.win.notify("No está instalado speaker-test ni paplay para probar el audio.", "warning")
+
     def on_volume_changed(self, scale):
         if self._updating:
             return
         val = int(scale.get_value())
         if self.backend == "PulseAudio/PipeWire":
             run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{val}%"])
+        elif self.backend == "PipeWire (wpctl)":
+            run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{val}%"])
         elif self.backend == "ALSA":
             run_cmd(["amixer", "sset", "Master", f"{val}%"])
 
@@ -3207,6 +3724,8 @@ class SoundPanel(BasePanel):
         muted = switch.get_active()
         if self.backend == "PulseAudio/PipeWire":
             run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0"])
+        elif self.backend == "PipeWire (wpctl)":
+            run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"])
         elif self.backend == "ALSA":
             run_cmd(["amixer", "sset", "Master", "mute" if muted else "unmute"])
 

@@ -760,11 +760,11 @@ fi
             "    terminal_output gfxterm\n"
             f"{bg_line}"
             "fi\n\n"
-            'menuentry "MyKOS SOS 13.0" {\n'
-            f"    linux /boot/vmlinuz-sos root={kernel_root} rw console=tty0 nomodeset modprobe.blacklist=nouveau nouveau.modeset=0 quiet\n"
+            'menuentry "MyKOS SOS 13.0 (Modo KMS Nativo)" {\n'
+            f"    linux /boot/vmlinuz-sos root={kernel_root} rw console=tty0 quiet\n"
             "}\n"
-            'menuentry "MyKOS SOS 13.0 (Modo KMS Nativo Sin nomodeset)" {\n'
-            f"    linux /boot/vmlinuz-sos root={kernel_root} rw console=tty0\n"
+            'menuentry "MyKOS SOS 13.0 (Modo Framebuffer Seguro · nomodeset)" {\n'
+            f"    linux /boot/vmlinuz-sos root={kernel_root} rw console=tty0 nomodeset modprobe.blacklist=nouveau nouveau.modeset=0 quiet\n"
             "}\n"
             'menuentry "MyKOS SOS 13.0 (Modo Seguro Sin Wi-Fi / BT)" {\n'
             f"    linux /boot/vmlinuz-sos root={kernel_root} rw console=tty0 nomodeset modprobe.blacklist=nouveau,btusb,bluetooth,iwlwifi,rtw88_pci,rtw89_pci,mt7921e,ath10k_pci,brcmfmac nouveau.modeset=0 pci=noaer\n"

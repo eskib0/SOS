@@ -272,6 +272,80 @@ def set_audio_volume(backend, pct):
         pass
 
 
+def list_audio_outputs(backend):
+    """Devuelve ([(id, label), ...], default_id) para el selector rápido del panel."""
+    items = []
+    default_id = ""
+    try:
+        if backend == "pactl":
+            rd = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=2)
+            if rd.returncode == 0:
+                default_id = rd.stdout.strip()
+            rs = subprocess.run(["pactl", "list", "sinks"], capture_output=True, text=True, timeout=2)
+            if rs.returncode == 0:
+                cur_name, cur_desc = "", ""
+                for ln in rs.stdout.splitlines():
+                    if re.match(r"^Sink #\d+", ln):
+                        if cur_name:
+                            items.append((cur_name, cur_desc or cur_name))
+                        cur_name, cur_desc = "", ""
+                    else:
+                        s = ln.strip()
+                        if s.startswith("Name:"):
+                            cur_name = s.split(":", 1)[1].strip()
+                        elif s.startswith("Description:"):
+                            cur_desc = s.split(":", 1)[1].strip()
+                if cur_name:
+                    items.append((cur_name, cur_desc or cur_name))
+        elif backend == "wpctl":
+            rs = subprocess.run(["wpctl", "status"], capture_output=True, text=True, timeout=2)
+            if rs.returncode == 0:
+                in_audio = False
+                in_sinks = False
+                for ln in rs.stdout.splitlines():
+                    if ln.startswith("Audio"):
+                        in_audio = True
+                        continue
+                    if in_audio and re.match(r"^[A-Z][a-z]+", ln):
+                        break
+                    if not in_audio:
+                        continue
+                    if "Sinks:" in ln:
+                        in_sinks = True
+                        continue
+                    if in_sinks:
+                        if any(k in ln for k in ("Sources:", "Filters:", "Streams:", "Devices:")):
+                            break
+                        m = re.search(r"(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]+\])?$", ln)
+                        if m:
+                            sid, desc = m.group(2).strip(), m.group(3).strip()
+                            items.append((sid, desc))
+                            if m.group(1):
+                                default_id = sid
+    except Exception:
+        pass
+    return items, default_id
+
+
+def set_audio_output(backend, sink_id):
+    if not sink_id:
+        return
+    try:
+        if backend == "pactl":
+            r = subprocess.run(["pactl", "set-default-sink", sink_id], capture_output=True, timeout=2)
+            if r.returncode == 0:
+                ri = subprocess.run(["pactl", "list", "short", "sink-inputs"], capture_output=True, text=True, timeout=2)
+                if ri.returncode == 0:
+                    for ln in ri.stdout.splitlines():
+                        parts = ln.split()
+                        if parts and parts[0].isdigit():
+                            subprocess.run(["pactl", "move-sink-input", parts[0], sink_id], capture_output=True, timeout=2)
+        elif backend == "wpctl":
+            subprocess.run(["wpctl", "set-default", sink_id], capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+
 def set_audio_mute(backend, muted):
     try:
         if backend == "wpctl":
@@ -716,6 +790,22 @@ class CalendarPanelWindow(Gtk.Window):
         vol_row.pack_end(self.vol_pct_lbl, False, False, 0)
         quick_box.pack_start(vol_row, False, False, 0)
 
+        out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        out_lbl = Gtk.Label(label="Salida")
+        out_lbl.get_style_context().add_class("sos-stat-label")
+        self.audio_out_combo = Gtk.ComboBoxText()
+        self.audio_out_combo.set_hexpand(True)
+        self.audio_out_combo.connect("changed", self._on_audio_output_changed)
+        btn_snd = Gtk.Button(label="Audio")
+        btn_snd.get_style_context().add_class("sos-flat-btn")
+        btn_snd.set_tooltip_text("Abrir ajustes completos de sonido y perfiles HDMI")
+        btn_snd.connect("clicked", lambda *_: self._on_open_settings("sound"))
+        out_row.pack_start(out_lbl, False, False, 0)
+        out_row.pack_start(self.audio_out_combo, True, True, 0)
+        out_row.pack_end(btn_snd, False, False, 0)
+        quick_box.pack_start(out_row, False, False, 0)
+        self._last_audio_sinks = None
+
         net_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         net_ico = self._safe_icon("network-wireless-symbolic", 16, "⇄")
         self.net_status_lbl = Gtk.Label(label="Red: comprobando...")
@@ -895,6 +985,19 @@ class CalendarPanelWindow(Gtk.Window):
                 self.vol_pct_lbl.set_text("Sil." if muted else f"{vol}%")
                 self.mute_btn.set_active(muted)
                 self.mute_btn.set_label("⊘" if muted else "♫")
+                sinks, def_sink = list_audio_outputs(self._audio_backend)
+                sig = (tuple(sinks), def_sink)
+                if sig != self._last_audio_sinks:
+                    self._last_audio_sinks = sig
+                    self.audio_out_combo.remove_all()
+                    for sid, slabel in sinks:
+                        short = slabel if len(slabel) <= 28 else slabel[:25] + "…"
+                        self.audio_out_combo.append(sid, short)
+                    if def_sink and any(s[0] == def_sink for s in sinks):
+                        self.audio_out_combo.set_active_id(def_sink)
+                    elif sinks:
+                        self.audio_out_combo.set_active(0)
+                    self.audio_out_combo.set_sensitive(bool(sinks))
             finally:
                 self._updating_audio = False
 
@@ -922,6 +1025,16 @@ class CalendarPanelWindow(Gtk.Window):
         self.vol_pct_lbl.set_text("Sil." if muted else f"{int(self.vol_scale.get_value())}%")
         if self._audio_backend:
             set_audio_mute(self._audio_backend, muted)
+
+    def _on_audio_output_changed(self, combo):
+        if self._loading or self._updating_audio:
+            return
+        if self._audio_backend is None:
+            self._audio_backend = detect_audio_backend()
+        sink_id = combo.get_active_id()
+        if self._audio_backend and sink_id:
+            set_audio_output(self._audio_backend, sink_id)
+            self._last_audio_sinks = None
 
     def _on_dnd_toggled(self, sw, _param):
         if self._loading:
