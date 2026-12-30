@@ -1,8 +1,8 @@
 {
   "name": "MyKOS SOS",
-  "version": "13.0.7",
+  "version": "13.0.8",
   "base": "LFS 12.4 (SysVinit)",
   "codename": "soberano",
   "repo": "eskib0/SOS",
-  "released_at": "2026-12-26"
+  "released_at": "2026-12-30"
 }

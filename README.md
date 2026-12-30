@@ -1,7 +1,7 @@
 # <span translate="no">MyKOS SOS</span> — Sistema Operativo Soberano
 
-> **"Tu Máquina, Tus Reglas."**  
-> Capa completa de escritorio, instalador, configuración de kernel, asistente técnico local (**Centinela IA**) y sistema de actualizaciones firmadas (**Ed25519 + SHA-256**) construida sobre **Linux From Scratch 12.4 (SysVinit, cero `systemd`)** con compatibilidad universal `x86-64` baseline.
+> **"Tu Máquina, Tus Reglas."** · **Versión actual: `v13.0.8` (`soberano`)**  
+> Capa completa de escritorio, instalador, configuración de kernel (KMS nativo por defecto), asistente técnico local (**Centinela IA**) y sistema de actualizaciones firmadas (**Ed25519 + SHA-256**) construida sobre **Linux From Scratch 12.4 (SysVinit, cero `systemd`)** con compatibilidad universal `x86-64` baseline.
 
 ---
 
@@ -33,18 +33,17 @@ SOS/
 │   ├── sos-archive.py          # Gestor seguro de comprimidos (.zip, .tar.gz, .tar.xz, .tar.bz2, .tar.zst)
 │   ├── store.py                # Tienda de Software MyKOS SOS (Flathub + Capa Superior MyKOS)
 │   ├── centinela-hud.py        # Interfaz gráfica del asistente local Centinela SOS
-│   ├── editor.py               # Editor ligero de texto y código
-│   ├── appearance.py           # Módulo auxiliar de apariencia GTK/XFCE
-│   ├── control-center.py       # Módulo clásico de control
-│   └── sos-hud.py              # HUD clásico de telemetría rápida
+│   └── editor.py               # Editor ligero de texto y código
 ├── sos-settings/               # Gestor de sesión X11, greeter y Centro de Configuración
 │   ├── sos-dm.sh               # Display Manager sobre Xorg único con cookie Xauthority 0600 aleatoria
 │   ├── sos-login.py            # Inicio y bloqueo de sesión (libcrypt + protección anti-fuerza bruta)
-│   ├── sos-power-helper.py     # Helper privilegiado acotado para apagado, suspensión y bloqueo
-│   ├── sos-power-menu.py       # Menú gráfico de energía SysVinit
-│   ├── sos-settings.py         # Centro de Configuración unificado (Wi-Fi, Pantalla GRUB/KMS, Audio...)
+│   ├── sos-acpid.py            # Daemon ACPI ligero SysVinit (tapa portátil y botón físico de encendido)
+│   ├── sos-idle-lock.py        # Watcher X11 de bloqueo automático por inactividad
+│   ├── sos-power-helper.py     # Helper privilegiado acotado (apagado, reinicio, suspensión mem/freeze, brillo, USB/Wi-Fi)
+│   ├── sos-power-menu.py       # Menú gráfico de energía SysVinit con fallback real, bloqueo previo y log de errores
+│   ├── sos-settings.py         # Centro de Configuración (Wi-Fi, Multi-monitor 3+/Hz/KMS, Salidas/Perfiles HDMI, Batería/Brillo/ACPI, Zona horaria/RTC UTC)
 │   ├── sos-app-menu.py         # Menú de inicio cristal oscuro (ejecución directa sin shell=True)
-│   ├── sos-calendar-panel.py   # Calendario desplegable con control de volumen y red
+│   ├── sos-calendar-panel.py   # Calendario desplegable con volumen, selector de salida de audio, brillo, batería y red
 │   ├── install.sh              # Instalador local de la suite sos-settings
 │   ├── deploy-lfs.sh           # Script de inyección directa sobre imagen lfs-disk.img
 │   └── assets/                 # 13 fondos oficiales FHD/4K + iconos PNG propios

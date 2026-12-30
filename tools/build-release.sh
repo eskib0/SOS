@@ -47,7 +47,7 @@ with open(dst, "w", encoding="utf-8") as fh:
 PY
 
 # 2. Suite sos-apps (/opt/sos/apps + /usr/local/bin)
-for app_py in store.py editor.py centinela-hud.py sos-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
+for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOT_OUT/opt/sos/apps/$app_py"
     fi
@@ -63,7 +63,7 @@ ln -sf /opt/sos/apps/sos-archive.py "$ROOT_OUT/usr/local/bin/sos-archive"
 ln -sf /opt/sos/apps/sos-deb.py "$ROOT_OUT/usr/local/bin/sos-deb"
 
 # 3. Suite sos-settings (/usr/local/bin)
-for s_app in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login; do
+for s_app in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock; do
     if [ -f "$REPO_ROOT/sos-settings/${s_app}.py" ]; then
         install -m 755 "$REPO_ROOT/sos-settings/${s_app}.py" "$ROOT_OUT/usr/local/bin/${s_app}"
     fi
@@ -73,7 +73,7 @@ if [ -f "$REPO_ROOT/sos-settings/sos-dm.sh" ]; then
 fi
 
 # Enlaces espejo en /usr/bin para garantizar disponibilidad universal en PATH
-for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-monitor sos-viewer sos-screenshot sos-archive sos-deb sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-dm; do
+for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-monitor sos-viewer sos-screenshot sos-archive sos-deb sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock sos-dm; do
     ln -sf "/usr/local/bin/$bin_name" "$ROOT_OUT/usr/bin/$bin_name"
 done
 
@@ -258,6 +258,13 @@ image/bmp=sos-viewer.desktop
 image/gif=sos-viewer.desktop
 image/svg+xml=sos-viewer.desktop
 text/plain=sos-editor.desktop
+application/pdf=firefox.desktop;org.kde.okular.desktop;org.gnome.Evince.desktop;
+video/mp4=org.videolan.VLC.desktop;firefox.desktop;
+video/x-matroska=org.videolan.VLC.desktop;
+video/webm=org.videolan.VLC.desktop;firefox.desktop;
+audio/mpeg=org.videolan.VLC.desktop;firefox.desktop;
+audio/ogg=org.videolan.VLC.desktop;firefox.desktop;
+audio/flac=org.videolan.VLC.desktop;
 EOF
 chmod 644 "$ROOT_OUT/usr/share/applications/mimeapps.list"
 
@@ -297,6 +304,98 @@ for bm_dir in /etc/skel/.config/gtk-3.0 /home/*/.config/gtk-3.0; do
     chown -R "$owner" "$bm_dir" 2>/dev/null || true
 done
 [ -x /usr/local/bin/sos-power-helper ] && /usr/local/bin/sos-power-helper usb-scan >/dev/null 2>&1 || true
+
+# Migración OTA v13.0.8: sudoers de energía para grupo wheel + @includedir activo
+if [ -f /etc/sudoers ]; then
+    chmod 640 /etc/sudoers 2>/dev/null || true
+    if grep -Eq '^[[:space:]]*#@includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers; then
+        sed -i -E 's/^[[:space:]]*#(@includedir[[:space:]]+\/etc\/sudoers\.d)/\1/' /etc/sudoers
+    elif ! grep -Eq '^[[:space:]]*@includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers; then
+        echo '@includedir /etc/sudoers.d' >> /etc/sudoers
+    fi
+    chmod 440 /etc/sudoers 2>/dev/null || true
+fi
+mkdir -p /etc/sudoers.d
+cat > /etc/sudoers.d/sos-wheel << 'EOF_WHEEL'
+%wheel ALL=(ALL:ALL) ALL
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+EOF_WHEEL
+chmod 440 /etc/sudoers.d/sos-wheel 2>/dev/null || true
+
+# Migración OTA v13.0.8: zona horaria válida y convención RTC UTC
+if [ ! -e /etc/localtime ]; then
+    TZ_TARGET="Europe/Madrid"
+    [ -f /etc/timezone ] && TZ_CAND="$(tr -d '\r\n' < /etc/timezone)" && [ -n "$TZ_CAND" ] && TZ_TARGET="$TZ_CAND"
+    if [ -f "/usr/share/zoneinfo/$TZ_TARGET" ]; then
+        ln -sf "../usr/share/zoneinfo/$TZ_TARGET" /etc/localtime
+        printf '%s\n' "$TZ_TARGET" > /etc/timezone
+        chmod 644 /etc/timezone
+    fi
+fi
+mkdir -p /etc/sysconfig
+if [ ! -f /etc/sysconfig/clock ]; then
+    printf 'UTC=1\nCLOCKPARAMS=\n' > /etc/sysconfig/clock
+    chmod 644 /etc/sysconfig/clock
+fi
+
+# Migración OTA v13.0.8: poner entrada KMS Nativo como predeterminada en /boot/grub/grub.cfg (con backup)
+if [ -f /boot/grub/grub.cfg ]; then
+    python3 - << 'PY_GRUB' 2>/dev/null || true
+import re, shutil
+from pathlib import Path
+
+cfg = Path("/boot/grub/grub.cfg")
+txt = cfg.read_text(encoding="utf-8", errors="replace")
+entries = []
+for m in re.finditer(r'menuentry\s+"([^"]+)"\s*\{(.*?)\n\}', txt, re.DOTALL):
+    title, body = m.group(1), m.group(2)
+    linux_lines = [ln.strip() for ln in body.splitlines() if ln.strip().startswith("linux ")]
+    linux_cmd = " ".join(linux_lines)
+    is_kms = bool(linux_cmd) and ("nomodeset" not in linux_cmd.split())
+    tl = title.lower()
+    is_extra = ("sin wi-fi" in tl) or ("1024x768" in tl) or ("verbose" in tl)
+    entries.append((is_kms, is_extra))
+
+kms_idx = next((i for i, (k, e) in enumerate(entries) if k and not e), None)
+if kms_idx is None:
+    kms_idx = next((i for i, (k, _e) in enumerate(entries) if k), None)
+
+if kms_idx is not None:
+    bak = Path("/boot/grub/grub.cfg.sos-pre-kms.bak")
+    if not bak.exists():
+        shutil.copy2(cfg, bak)
+    if re.search(r"^\s*set\s+default=\d+", txt, re.MULTILINE):
+        new_txt = re.sub(r"^\s*set\s+default=\d+", f"set default={kms_idx}", txt, count=1, flags=re.MULTILINE)
+    else:
+        new_txt = f"set default={kms_idx}\n" + txt
+    if new_txt != txt:
+        cfg.write_text(new_txt, encoding="utf-8")
+PY_GRUB
+fi
+
+# Migración OTA v13.0.8: servicio SysVinit sos-acpid + limpieza de módulos legado
+rm -f /opt/sos/apps/appearance.py /opt/sos/apps/control-center.py /opt/sos/apps/sos-hud.py 2>/dev/null || true
+mkdir -p /etc/rc.d/init.d /etc/rc.d/rc3.d
+cat > /etc/rc.d/init.d/sos-acpid << 'EOF_ACPID'
+#!/bin/sh
+case "$1" in
+    start)
+        [ -x /usr/local/bin/sos-acpid ] && /usr/local/bin/sos-acpid >/dev/null 2>&1 &
+        ;;
+    stop)
+        [ -f /run/sos-acpid.pid ] && kill "$(cat /run/sos-acpid.pid)" 2>/dev/null || true
+        ;;
+    restart)
+        "$0" stop; sleep 0.5; "$0" start
+        ;;
+esac
+exit 0
+EOF_ACPID
+chmod 755 /etc/rc.d/init.d/sos-acpid 2>/dev/null || true
+ln -sf ../init.d/sos-acpid /etc/rc.d/rc3.d/S85sos-acpid 2>/dev/null || true
+if [ ! -f /run/sos-acpid.pid ] && [ -x /usr/local/bin/sos-acpid ]; then
+    /etc/rc.d/init.d/sos-acpid start 2>/dev/null || true
+fi
 
 # Anclar las nuevas utilidades en panel.json de los usuarios existentes sin borrar su personalización
 python3 - << 'PY' 2>/dev/null || true

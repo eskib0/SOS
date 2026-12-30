@@ -481,12 +481,47 @@ def do_power(action: str, state_file: Path = Path("/sys/power/state")) -> int:
     return 2
 
 
+def set_brightness(pct_str: str, backlight_root: Path = Path("/sys/class/backlight")) -> int:
+    """Ajusta el brillo de la pantalla (5..100%) de forma segura en /sys/class/backlight."""
+    try:
+        pct = int(pct_str)
+    except ValueError:
+        print("sos-power-helper: brillo debe ser un entero entre 5 y 100", file=sys.stderr)
+        return 2
+    pct = max(5, min(100, pct))
+    if not backlight_root.is_dir():
+        print("sos-power-helper: /sys/class/backlight no existe en este equipo", file=sys.stderr)
+        return 1
+    devices = sorted(p for p in backlight_root.iterdir() if p.is_dir())
+    if not devices:
+        print("sos-power-helper: no hay dispositivos de retroiluminación disponibles", file=sys.stderr)
+        return 1
+    written = False
+    for dev in devices:
+        max_f = dev / "max_brightness"
+        cur_f = dev / "brightness"
+        if not (max_f.is_file() and cur_f.exists()):
+            continue
+        try:
+            max_val = int(max_f.read_text(encoding="utf-8").strip())
+            if max_val <= 0:
+                continue
+            target = max(1, min(max_val, int(round(max_val * pct / 100.0))))
+            cur_f.write_text(f"{target}\n", encoding="utf-8")
+            written = True
+        except (OSError, ValueError) as exc:
+            print(f"sos-power-helper: error ajustando brillo en {dev.name}: {exc}", file=sys.stderr)
+    return 0 if written else 1
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         return 2
     action = sys.argv[1].strip()
     if action in ("poweroff", "reboot", "suspend"):
         return do_power(action)
+    if action == "brightness-set" and len(sys.argv) >= 3:
+        return set_brightness(sys.argv[2].strip())
     if action == "wifi-recover":
         return recover_wifi()
     if action == "usb-wifi-eject":

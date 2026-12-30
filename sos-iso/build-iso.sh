@@ -346,11 +346,12 @@ fi
 
 # Sincronizar aplicaciones de sos-apps (/opt/sos/apps/)
 mkdir -p "$ROOTFS/opt/sos/apps" "$ROOTFS/usr/local/bin"
-for app_py in store.py editor.py centinela-hud.py appearance.py control-center.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
+for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOTFS/opt/sos/apps/$app_py"
     fi
 done
+rm -f "$ROOTFS/opt/sos/apps/appearance.py" "$ROOTFS/opt/sos/apps/control-center.py" "$ROOTFS/opt/sos/apps/sos-hud.py"
 ln -sf /opt/sos/apps/store.py "$ROOTFS/usr/local/bin/sos-store"
 ln -sf /opt/sos/apps/editor.py "$ROOTFS/usr/local/bin/sos-editor"
 ln -sf /opt/sos/apps/centinela-hud.py "$ROOTFS/usr/local/bin/sos-centinela-hud"
@@ -364,8 +365,8 @@ if [ -f "$REPO_ROOT/version.json" ]; then
     install -m 644 "$REPO_ROOT/version.json" "$ROOTFS/etc/sos-version.json"
 fi
 
-# Sincronizar todas las aplicaciones de sos-settings actualizadas desde el repositorio (incluido sos-login, sos-power-helper y sos-dm)
-for app_name in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login; do
+# Sincronizar todas las aplicaciones de sos-settings actualizadas desde el repositorio (incluido sos-login, sos-power-helper, sos-acpid, sos-idle-lock y sos-dm)
+for app_name in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock; do
     if [ -f "$REPO_ROOT/sos-settings/${app_name}.py" ]; then
         install -m 755 "$REPO_ROOT/sos-settings/${app_name}.py" "$ROOTFS/usr/local/bin/${app_name}"
     fi
@@ -373,6 +374,26 @@ done
 if [ -f "$REPO_ROOT/sos-settings/sos-dm.sh" ]; then
     install -m 755 "$REPO_ROOT/sos-settings/sos-dm.sh" "$ROOTFS/usr/local/bin/sos-dm"
 fi
+
+# Servicio SysVinit para sos-acpid (tapa de portátil y botón de encendido)
+mkdir -p "$ROOTFS/etc/rc.d/init.d" "$ROOTFS/etc/rc.d/rc3.d"
+cat > "$ROOTFS/etc/rc.d/init.d/sos-acpid" << 'EOF_ACPID'
+#!/bin/sh
+case "$1" in
+    start)
+        [ -x /usr/local/bin/sos-acpid ] && /usr/local/bin/sos-acpid >/dev/null 2>&1 &
+        ;;
+    stop)
+        [ -f /run/sos-acpid.pid ] && kill "$(cat /run/sos-acpid.pid)" 2>/dev/null || true
+        ;;
+    restart)
+        "$0" stop; sleep 0.5; "$0" start
+        ;;
+esac
+exit 0
+EOF_ACPID
+chmod 755 "$ROOTFS/etc/rc.d/init.d/sos-acpid"
+ln -sf ../init.d/sos-acpid "$ROOTFS/etc/rc.d/rc3.d/S85sos-acpid"
 if [ -f "$REPO_ROOT/centinela/sos" ]; then
     install -m 755 "$REPO_ROOT/centinela/sos" "$ROOTFS/usr/bin/sos"
 fi
@@ -1206,6 +1227,13 @@ image/bmp=sos-viewer.desktop
 image/gif=sos-viewer.desktop
 image/svg+xml=sos-viewer.desktop
 text/plain=sos-editor.desktop
+application/pdf=firefox.desktop;org.kde.okular.desktop;org.gnome.Evince.desktop;
+video/mp4=org.videolan.VLC.desktop;firefox.desktop;
+video/x-matroska=org.videolan.VLC.desktop;
+video/webm=org.videolan.VLC.desktop;firefox.desktop;
+audio/mpeg=org.videolan.VLC.desktop;firefox.desktop;
+audio/ogg=org.videolan.VLC.desktop;firefox.desktop;
+audio/flac=org.videolan.VLC.desktop;
 EOF
 cp -f "$ROOTFS/usr/share/applications/mimeapps.list" "$SKEL/.config/mimeapps.list"
 chmod 644 "$ROOTFS/usr/share/applications"/sos-*.desktop "$ROOTFS/usr/share/applications/mimeapps.list"

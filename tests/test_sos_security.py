@@ -417,39 +417,70 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
                             return ns[method_name]
             raise AssertionError(f"No existe {cls_name}.{method_name}")
 
+        parse_grub = _extract_static("DisplayPanel", "parse_grub_entries")
         parse_xrandr = _extract_static("DisplayPanel", "parse_xrandr_query")
         build_mm = _extract_static("DisplayPanel", "build_multimonitor_command")
+        build_rev = _extract_static("DisplayPanel", "build_revert_command")
         parse_sinks = _extract_static("SoundPanel", "parse_pactl_sinks")
         parse_cards = _extract_static("SoundPanel", "parse_pactl_cards")
         parse_wpctl = _extract_static("SoundPanel", "parse_wpctl_sinks")
 
+        # 1) Clasificación de grub.cfg viejo (entrada 0 con nomodeset sin decirlo en el título, entrada 1 KMS)
+        old_grub = (
+            "set default=0\n"
+            'menuentry "MyKOS SOS 13.0" {\n'
+            "    linux /boot/vmlinuz-sos root=PARTUUID=abc rw console=tty0 nomodeset quiet\n"
+            "}\n"
+            'menuentry "MyKOS SOS 13.0 (Modo KMS Nativo Sin nomodeset)" {\n'
+            "    linux /boot/vmlinuz-sos root=PARTUUID=abc rw console=tty0\n"
+            "}\n"
+        )
+        entries, def_idx = parse_grub(old_grub)
+        self.assertEqual(def_idx, 0)
+        self.assertTrue(entries[0]["has_nomodeset"])
+        self.assertFalse(entries[0]["is_kms"])
+        self.assertTrue(entries[1]["is_kms"])
+
+        # 2) Multi-monitor de 3 pantallas + refrescos (Hz) + reversión completa
         sample_xrandr = (
-            "Screen 0: minimum 320 x 200, current 3840 x 1080, maximum 16384 x 16384\n"
+            "Screen 0: minimum 320 x 200, current 5760 x 1080, maximum 16384 x 16384\n"
             "eDP-1 connected primary 1920x1080+0+0 (normal left inverted right)\n"
-            "   1920x1080     60.00*+  48.00\n"
+            "   1920x1080     60.00*+  144.00\n"
             "   1280x720      60.00\n"
             "HDMI-1 connected 1920x1080+1920+0 left (normal left inverted right)\n"
-            "   1920x1080     60.00*+\n"
+            "   1920x1080     144.00*+  60.00\n"
             "   1280x720      60.00\n"
-            "DP-1 disconnected\n"
+            "DP-1 connected 1920x1080+3840+0 (normal left inverted right)\n"
+            "   1920x1080     75.00*+\n"
         )
         parsed = parse_xrandr(sample_xrandr)
         self.assertEqual(parsed["primary"], "eDP-1")
-        self.assertEqual(list(parsed["outputs"].keys()), ["eDP-1", "HDMI-1"])
+        self.assertEqual(list(parsed["outputs"].keys()), ["eDP-1", "HDMI-1", "DP-1"])
         self.assertEqual(parsed["active_modes"]["HDMI-1"], "1920x1080")
+        self.assertEqual(parsed["active_rates"]["HDMI-1"], "144.00")
+        self.assertIn("144.00", parsed["mode_rates"]["eDP-1"]["1920x1080"])
         self.assertEqual(parsed["active_rotations"]["HDMI-1"], "left")
 
-        cmd_hdmi_primary = build_mm(
-            parsed["outputs"], "HDMI-1", "1920x1080", "normal", True, True, "extend_right", parsed["active_modes"]
+        cmd_3mon = build_mm(
+            parsed["outputs"], "HDMI-1", "1920x1080", "normal", True, True, "extend_below",
+            parsed["active_modes"], rate="144.00", active_rates=parsed["active_rates"]
         )
-        self.assertIn("--primary", cmd_hdmi_primary)
-        self.assertIn("--right-of", cmd_hdmi_primary)
-        self.assertIn("eDP-1", cmd_hdmi_primary)
+        self.assertIn("--primary", cmd_3mon)
+        self.assertIn("--below", cmd_3mon)
+        self.assertIn("--rate", cmd_3mon)
+        self.assertIn("144.00", cmd_3mon)
+        self.assertIn("eDP-1", cmd_3mon)
+        self.assertIn("DP-1", cmd_3mon)
 
         cmd_single = build_mm(
             parsed["outputs"], "HDMI-1", "1920x1080", "normal", True, True, "single", parsed["active_modes"]
         )
-        self.assertIn("--off", cmd_single)
+        self.assertEqual(cmd_single.count("--off"), 2)
+
+        cmd_rev = build_rev(parsed)
+        self.assertIn("--pos", cmd_rev)
+        self.assertIn("3840x0", cmd_rev)
+        self.assertIn("DP-1", cmd_rev)
 
         sample_sinks = (
             "Sink #42\n"
@@ -475,6 +506,8 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
             "\t\toutput:analog-stereo: Analog Stereo Output (sinks: 1, available: yes)\n"
             "\t\toutput:hdmi-stereo: Digital Stereo (HDMI) Output (sinks: 1, available: yes)\n"
             "\t\toutput:hdmi-stereo-extra1: HDMI 2 (sinks: 1, available: no)\n"
+            "\t\tinput:analog-stereo: Micrófono (sinks: 0, available: yes)\n"
+            "\t\toff: Apagado (sinks: 0, available: yes)\n"
             "\tActive Profile: output:analog-stereo\n"
         )
         cards = parse_cards(sample_cards)
@@ -482,6 +515,8 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         prof_ids = [p[0] for p in cards[0]["profiles"]]
         self.assertIn("output:hdmi-stereo", prof_ids)
         self.assertNotIn("output:hdmi-stereo-extra1", prof_ids)
+        self.assertNotIn("off", prof_ids)
+        self.assertNotIn("input:analog-stereo", prof_ids)
 
         sample_wpctl = (
             "Audio\n"
@@ -494,6 +529,57 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
         wsinks, wdef = parse_wpctl(sample_wpctl)
         self.assertEqual(wdef, "52")
         self.assertEqual(len(wsinks), 2)
+
+        # 3) Migración OTA en tools/build-release.sh incluye sudoers, RTC UTC y GRUB KMS
+        rel_src = (REPO_ROOT / "tools" / "build-release.sh").read_text(encoding="utf-8")
+        self.assertIn("sos-wheel", rel_src)
+        self.assertIn("/etc/sysconfig/clock", rel_src)
+        self.assertIn("grub.cfg.sos-pre-kms.bak", rel_src)
+
+    def test_21_brightness_battery_acpi_idle_lock_mime_and_orphan_cleanup(self):
+        import json as _json
+        import struct as _struct
+        # 1) set_brightness en sos-power-helper acota [5..100] y escribe valor proporcional
+        h = self.sos_power_helper
+        with tempfile.TemporaryDirectory() as td:
+            bl = Path(td) / "intel_backlight"
+            bl.mkdir()
+            (bl / "max_brightness").write_text("1000\n", encoding="utf-8")
+            (bl / "brightness").write_text("500\n", encoding="utf-8")
+            self.assertEqual(h.set_brightness("80", backlight_root=Path(td)), 0)
+            self.assertEqual((bl / "brightness").read_text(encoding="utf-8").strip(), "800")
+            # Clamp mínimo al 5% (evita pantalla totalmente negra)
+            self.assertEqual(h.set_brightness("0", backlight_root=Path(td)), 0)
+            self.assertEqual((bl / "brightness").read_text(encoding="utf-8").strip(), "50")
+            self.assertEqual(h.set_brightness("no-num", backlight_root=Path(td)), 2)
+
+        # 2) sos-acpid: carga de config y decodificación de evento SW_LID / KEY_POWER
+        acpid = load_module("sos_acpid_mod", REPO_ROOT / "sos-settings" / "sos-acpid.py")
+        raw_lid = _struct.pack(acpid.INPUT_EVENT_FMT, 0, 0, acpid.EV_SW, acpid.SW_LID, 1)
+        self.assertEqual(acpid.parse_input_event(raw_lid), (acpid.EV_SW, acpid.SW_LID, 1))
+        with tempfile.TemporaryDirectory() as td:
+            cfg_f = Path(td) / "sos-power.json"
+            cfg_f.write_text(_json.dumps({"lid_action": "lock", "power_button_action": "suspend"}), encoding="utf-8")
+            cfg = acpid.load_acpi_config(cfg_f)
+            self.assertEqual(cfg, {"lid_action": "lock", "power_button_action": "suspend"})
+
+        # 3) sos-idle-lock: lectura de minutos de inactividad
+        idle_mod = load_module("sos_idle_lock_mod", REPO_ROOT / "sos-settings" / "sos-idle-lock.py")
+        with tempfile.TemporaryDirectory() as td:
+            p_cfg = Path(td) / "power.json"
+            p_cfg.write_text(_json.dumps({"idle_lock_minutes": 15}), encoding="utf-8")
+            self.assertEqual(idle_mod.load_idle_lock_minutes(p_cfg), 15)
+
+        # 4) Huérfanos eliminados y MIME PDF/vídeo/audio presentes en ISO y OTA
+        for orphan in ("appearance.py", "control-center.py", "sos-hud.py"):
+            self.assertFalse((REPO_ROOT / "sos-apps" / orphan).exists(), f"Módulo legado no limpiado: {orphan}")
+        for rel in ("sos-iso/build-iso.sh", "tools/build-release.sh"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("application/pdf=firefox.desktop", src)
+            self.assertIn("video/mp4=", src)
+            self.assertIn("audio/mpeg=", src)
+            self.assertIn("sos-acpid", src)
+            self.assertIn("sos-idle-lock", src)
 
 
 if __name__ == "__main__":

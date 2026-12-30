@@ -212,18 +212,18 @@ def read_uptime():
 
 
 def detect_audio_backend():
-    if shutil.which("wpctl"):
-        try:
-            r = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2)
-            if r.returncode == 0 and "Volume:" in r.stdout:
-                return "wpctl"
-        except Exception:
-            pass
     if shutil.which("pactl"):
         try:
             r = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=2)
             if r.returncode == 0:
                 return "pactl"
+        except Exception:
+            pass
+    if shutil.which("wpctl"):
+        try:
+            r = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and "Volume:" in r.stdout:
+                return "wpctl"
         except Exception:
             pass
     if shutil.which("amixer"):
@@ -354,6 +354,58 @@ def set_audio_mute(backend, muted):
             subprocess.run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0"], capture_output=True, timeout=2)
         elif backend == "amixer":
             subprocess.run(["amixer", "sset", "Master", "mute" if muted else "unmute"], capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+
+def read_battery_summary(power_supply_root=Path("/sys/class/power_supply")):
+    """Devuelve (pct, status_es, is_low) si existe batería, o None en equipos de sobremesa."""
+    if not power_supply_root.is_dir():
+        return None
+    for dev in sorted(power_supply_root.iterdir()):
+        type_f = dev / "type"
+        cap_f = dev / "capacity"
+        if not (type_f.is_file() and cap_f.is_file()):
+            continue
+        try:
+            if type_f.read_text(encoding="utf-8", errors="replace").strip().lower() != "battery":
+                continue
+            pct = max(0, min(100, int(cap_f.read_text(encoding="utf-8", errors="replace").strip())))
+            st_raw = (dev / "status").read_text(encoding="utf-8", errors="replace").strip() if (dev / "status").is_file() else ""
+            st_es = {"Charging": "Cargando", "Discharging": "Batería", "Full": "Completa", "Not charging": "Conectada"}.get(st_raw, st_raw or "Batería")
+            is_low = (pct <= 15) and (st_raw == "Discharging")
+            return pct, st_es, is_low
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def read_brightness_pct(backlight_root=Path("/sys/class/backlight")):
+    if not backlight_root.is_dir():
+        return None
+    for dev in sorted(backlight_root.iterdir()):
+        max_f = dev / "max_brightness"
+        cur_f = dev / "brightness"
+        if max_f.is_file() and cur_f.is_file():
+            try:
+                mx = int(max_f.read_text(encoding="utf-8").strip())
+                cur = int(cur_f.read_text(encoding="utf-8").strip())
+                if mx > 0:
+                    return max(5, min(100, int(round(cur * 100.0 / mx))))
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def set_brightness_pct(pct):
+    pct = max(5, min(100, int(pct)))
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", "/usr/local/bin/sos-power-helper", "brightness-set", str(pct)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     except Exception:
         pass
 
@@ -806,6 +858,40 @@ class CalendarPanelWindow(Gtk.Window):
         quick_box.pack_start(out_row, False, False, 0)
         self._last_audio_sinks = None
 
+        # Control rápido de brillo (solo visible en equipos con /sys/class/backlight)
+        self._updating_bri = False
+        self.bri_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bri_lbl = Gtk.Label(label="Brillo")
+        bri_lbl.get_style_context().add_class("sos-stat-label")
+        self.bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 5)
+        self.bri_scale.set_draw_value(False)
+        self.bri_scale.set_hexpand(True)
+        self.bri_scale.connect("value-changed", self._on_brightness_changed)
+        self.bri_pct_lbl = Gtk.Label(label="—")
+        self.bri_pct_lbl.get_style_context().add_class("sos-stat-val")
+        self.bri_pct_lbl.set_size_request(36, -1)
+        self.bri_row.pack_start(bri_lbl, False, False, 0)
+        self.bri_row.pack_start(self.bri_scale, True, True, 0)
+        self.bri_row.pack_end(self.bri_pct_lbl, False, False, 0)
+        self.bri_row.set_no_show_all(True)
+        quick_box.pack_start(self.bri_row, False, False, 0)
+
+        # Indicador de batería (solo visible en portátiles con /sys/class/power_supply)
+        self._low_bat_warned = False
+        self.bat_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bat_ico = self._safe_icon("battery-good-symbolic", 16, "⚡")
+        self.bat_status_lbl = Gtk.Label(label="")
+        self.bat_status_lbl.set_xalign(0)
+        self.bat_status_lbl.get_style_context().add_class("sos-stat-label")
+        btn_pwr = Gtk.Button(label="Energía")
+        btn_pwr.get_style_context().add_class("sos-flat-btn")
+        btn_pwr.connect("clicked", lambda *_: self._on_open_settings("power"))
+        self.bat_row.pack_start(bat_ico, False, False, 0)
+        self.bat_row.pack_start(self.bat_status_lbl, True, True, 0)
+        self.bat_row.pack_end(btn_pwr, False, False, 0)
+        self.bat_row.set_no_show_all(True)
+        quick_box.pack_start(self.bat_row, False, False, 0)
+
         net_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         net_ico = self._safe_icon("network-wireless-symbolic", 16, "⇄")
         self.net_status_lbl = Gtk.Label(label="Red: comprobando...")
@@ -1003,7 +1089,48 @@ class CalendarPanelWindow(Gtk.Window):
 
         net_txt, _connected = get_network_summary()
         self.net_status_lbl.set_text(net_txt)
+
+        bri = read_brightness_pct()
+        if bri is not None:
+            self._updating_bri = True
+            try:
+                self.bri_scale.set_value(bri)
+                self.bri_pct_lbl.set_text(f"{bri}%")
+                for ch in self.bri_row.get_children():
+                    ch.show_all()
+                self.bri_row.show()
+            finally:
+                self._updating_bri = False
+        else:
+            self.bri_row.hide()
+
+        bat = read_battery_summary()
+        if bat is not None:
+            pct, st_es, is_low = bat
+            self.bat_status_lbl.set_text(f"Batería: {pct}% ({st_es})" + (" · ¡Baja!" if is_low else ""))
+            for ch in self.bat_row.get_children():
+                ch.show_all()
+            self.bat_row.show()
+            if is_low and not self._low_bat_warned and shutil.which("notify-send"):
+                self._low_bat_warned = True
+                subprocess.Popen(
+                    ["notify-send", "-u", "critical", "Batería baja", f"Queda un {pct}% de batería. Conecta el cargador."],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            elif not is_low:
+                self._low_bat_warned = False
+        else:
+            self.bat_row.hide()
         return True
+
+    def _on_brightness_changed(self, scale):
+        if self._loading or self._updating_bri:
+            return
+        pct = int(scale.get_value())
+        self.bri_pct_lbl.set_text(f"{pct}%")
+        set_brightness_pct(pct)
 
     def _on_volume_changed(self, scale):
         if self._loading or self._updating_audio:

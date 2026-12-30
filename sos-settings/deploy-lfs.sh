@@ -49,6 +49,8 @@ install -m 755 "$SCRIPT_DIR/sos-power-helper.py" "$MNT/usr/local/bin/sos-power-h
 install -m 755 "$SCRIPT_DIR/sos-calendar-panel.py" "$MNT/usr/local/bin/sos-calendar-panel"
 install -m 755 "$SCRIPT_DIR/sos-app-menu.py" "$MNT/usr/local/bin/sos-app-menu"
 install -m 755 "$SCRIPT_DIR/sos-login.py" "$MNT/usr/local/bin/sos-login"
+install -m 755 "$SCRIPT_DIR/sos-acpid.py" "$MNT/usr/local/bin/sos-acpid"
+install -m 755 "$SCRIPT_DIR/sos-idle-lock.py" "$MNT/usr/local/bin/sos-idle-lock"
 install -m 755 "$SCRIPT_DIR/sos-dm.sh" "$MNT/usr/local/bin/sos-dm"
 
 # Asegurar @includedir /etc/sudoers.d y regla NOPASSWD de energía para grupo wheel
