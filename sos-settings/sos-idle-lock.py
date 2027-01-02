@@ -95,10 +95,41 @@ def get_idle_seconds() -> int | None:
 
 def _is_lock_screen_running() -> bool:
     try:
-        r = subprocess.run(["pgrep", "-f", "sos-login.*--lock"], capture_output=True, timeout=2)
+        r = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "sos-login.*--lock"], capture_output=True, timeout=2)
         return r.returncode == 0
     except Exception:
         return False
+
+
+def evaluate_lock_watchdog(lock_engaged: bool, proc_returncode: int | None) -> tuple[bool, bool]:
+    """
+    Evalúa el estado del subproceso `sos-login --lock` vigilado:
+    - Si sigue corriendo (returncode is None): mantiene lock_engaged=True, relaunch=False.
+    - Si salió con código 0 (desbloqueo legítimo con contraseña): lock_engaged=False, relaunch=False.
+    - Si murió con código != 0 (pkill / SIGTERM / SIGKILL / crash): mantiene lock_engaged=True y fuerza relaunch=True.
+    """
+    if not lock_engaged:
+        return False, False
+    if proc_returncode is None:
+        return True, False
+    if proc_returncode == 0:
+        return False, False
+    return True, True
+
+
+def _spawn_locker() -> subprocess.Popen | None:
+    lock_bin = "/usr/local/bin/sos-login" if Path("/usr/local/bin/sos-login").exists() else "sos-login"
+    if not shutil.which(lock_bin):
+        return None
+    try:
+        return subprocess.Popen(
+            [lock_bin, "--lock"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
 
 
 def _on_sigterm(_signum, _frame):
@@ -110,43 +141,53 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
     signal.signal(signal.SIGINT, _on_sigterm)
 
-    if PID_FILE.exists():
+    if PID_FILE.exists() and not PID_FILE.is_symlink():
         try:
             old_pid = int(PID_FILE.read_text().strip())
             if old_pid != os.getpid():
-                os.kill(old_pid, 0)
-                return 0
+                cmdline_f = Path(f"/proc/{old_pid}/cmdline")
+                if not cmdline_f.is_file() or b"sos-idle-lock" in cmdline_f.read_bytes():
+                    os.kill(old_pid, 0)
+                    return 0
         except Exception:
             pass
     try:
+        if PID_FILE.is_symlink():
+            PID_FILE.unlink()
         PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
     except OSError:
         pass
 
     locked_this_idle = False
+    lock_engaged = False
+    lock_proc: subprocess.Popen | None = None
     try:
         while _RUNNING:
+            if lock_engaged and lock_proc is not None:
+                rc = lock_proc.poll()
+                lock_engaged, relaunch = evaluate_lock_watchdog(lock_engaged, rc)
+                if relaunch:
+                    if not _is_lock_screen_running():
+                        lock_proc = _spawn_locker()
+                        lock_engaged = lock_proc is not None
+                elif not lock_engaged:
+                    lock_proc = None
+
             mins = load_idle_lock_minutes()
             if mins > 0:
                 idle_s = get_idle_seconds()
                 if idle_s is not None:
                     if idle_s >= mins * 60:
-                        if not locked_this_idle and not _is_lock_screen_running():
+                        if not locked_this_idle and not lock_engaged and not _is_lock_screen_running():
                             locked_this_idle = True
-                            lock_bin = "/usr/local/bin/sos-login" if Path("/usr/local/bin/sos-login").exists() else "sos-login"
-                            if shutil.which(lock_bin):
-                                subprocess.Popen(
-                                    [lock_bin, "--lock"],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    start_new_session=True,
-                                )
-                    else:
+                            lock_proc = _spawn_locker()
+                            lock_engaged = lock_proc is not None
+                    elif not lock_engaged:
                         locked_this_idle = False
-            time.sleep(5)
+            time.sleep(1.5 if lock_engaged else 5.0)
     finally:
         try:
-            if PID_FILE.exists() and PID_FILE.read_text().strip() == str(os.getpid()):
+            if PID_FILE.exists() and not PID_FILE.is_symlink() and PID_FILE.read_text().strip() == str(os.getpid()):
                 PID_FILE.unlink()
         except OSError:
             pass

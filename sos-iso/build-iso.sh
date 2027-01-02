@@ -8,7 +8,7 @@ CALLER_HOME="$(getent passwd "$CALLER_USER" 2>/dev/null | cut -d: -f6)"
 [ -z "$CALLER_HOME" ] && CALLER_HOME="$HOME"
 SOS_LFS_DIR="${SOS_LFS_DIR:-$CALLER_HOME/MyKOS-lfs}"
 
-SOS_VERSION="$(python3 -c "import json; print(json.load(open('$REPO_ROOT/version.json'))['version'])" 2>/dev/null || echo "13.0.3")"
+SOS_VERSION="$(python3 -c "import json; print(json.load(open('$REPO_ROOT/version.json'))['version'])" 2>/dev/null || echo "13.0.8")"
 IMG="${SOS_DISK_IMG:-$SOS_LFS_DIR/lfs-disk.img}"
 KERNEL="${SOS_KERNEL_IMG:-$SOS_LFS_DIR/vmlinuz-sos}"
 BOOT_PNG="$REPO_ROOT/sos-settings/assets/mykos-sos-boot.png"
@@ -126,13 +126,20 @@ fi
 EOF
 chmod 644 "$SKEL/.bashrc" "$SKEL/.bash_profile"
 
-# Asegurar XDG_RUNTIME_DIR consistente (/tmp/runtime-UID) y crear .xinitrc blindado con log en /tmp/xsession.log
+# Asegurar XDG_RUNTIME_DIR seguro (priorizando /run/user/UID creado por sos-dm; fallback /tmp/runtime-UID sin symlinks)
 for prof_rt in "$ROOTFS/etc/profile.d/xdg-runtime.sh" "$ROOTFS/etc/profile.d/xdg_runtime.sh"; do
     cat > "$prof_rt" << 'EOF'
-export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
-if [ ! -d "$XDG_RUNTIME_DIR" ]; then
-    mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
-    chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+if [ -d "/run/user/$(id -u)" ] && [ ! -L "/run/user/$(id -u)" ] && [ -O "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+else
+    export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+    if [ -L "$XDG_RUNTIME_DIR" ]; then
+        rm -f "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    fi
+    if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+        mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+        chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    fi
 fi
 EOF
 done
@@ -141,26 +148,35 @@ chmod 755 "$ROOTFS/etc/profile.d/xdg_runtime.sh" "$ROOTFS/etc/profile.d/xdg-runt
 cat > "$SKEL/.xinitrc" << 'EOF'
 #!/bin/sh
 LOGFILE="/tmp/xsession-$(id -u).log"
+[ -L "$LOGFILE" ] && rm -f "$LOGFILE" 2>/dev/null || true
 rm -f "$LOGFILE" 2>/dev/null || true
 exec > "$LOGFILE" 2>&1
 set -x
 
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export LANG="es_ES.UTF-8"
-export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
-mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+if [ -d "/run/user/$(id -u)" ] && [ ! -L "/run/user/$(id -u)" ] && [ -O "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+else
+    export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+    [ -L "$XDG_RUNTIME_DIR" ] && rm -f "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+fi
 export XFSM_VERBOSE=1
 
-# Asegurar directorios de sockets X11/ICE y cookie X11 privada (0600)
-sudo -n mkdir -p -m 1777 /tmp/.ICE-unix /tmp/.X11-unix 2>/dev/null || true
+# Asegurar cookie X11 privada (0600) sin seguir symlinks
 AUTH_SRC="$(ls -t "$HOME"/.serverauth.* "$HOME/.Xauthority" 2>/dev/null | head -n 1)"
-if [ -n "$AUTH_SRC" ] && [ -f "$AUTH_SRC" ]; then
-    [ "$AUTH_SRC" != "$HOME/.Xauthority" ] && cp -f "$AUTH_SRC" "$HOME/.Xauthority" 2>/dev/null || true
-    chmod 600 "$HOME/.Xauthority" 2>/dev/null || true
+if [ -n "$AUTH_SRC" ] && [ -f "$AUTH_SRC" ] && [ ! -L "$AUTH_SRC" ]; then
+    if [ "$AUTH_SRC" != "$HOME/.Xauthority" ]; then
+        [ -L "$HOME/.Xauthority" ] && rm -f "$HOME/.Xauthority" 2>/dev/null || true
+        cp -f --remove-destination "$AUTH_SRC" "$HOME/.Xauthority" 2>/dev/null || true
+    fi
+    [ ! -L "$HOME/.Xauthority" ] && chmod 600 "$HOME/.Xauthority" 2>/dev/null || true
     export XAUTHORITY="$HOME/.Xauthority"
 fi
 
 setxkbmap es 2>/dev/null || true
+xset s 600 >/dev/null 2>&1; xset +dpms >/dev/null 2>&1; xset dpms 600 600 600 >/dev/null 2>&1 || true
 [ -f "$HOME/.Xresources" ] && xrdb -merge "$HOME/.Xresources"
 
 rm -f "/tmp/.sos-logout-$(id -u)"
@@ -223,10 +239,25 @@ PORT="8080"
 CTX="4096"
 THREADS="$(nproc 2>/dev/null || echo 2)"
 PIDFILE="/run/sos-llm.pid"
+KEYFILE="/run/sos-llm.key"
 LOGFILE="/var/log/sos/llama-server.log"
 
 check_health() {
-    python3 -c "import urllib.request, sys; r = urllib.request.urlopen('http://${HOST}:${PORT}/health', timeout=1); sys.exit(0 if r.status == 200 else 1)" 2>/dev/null
+    python3 - "$HOST" "$PORT" "$KEYFILE" << 'PY_HEALTH' 2>/dev/null
+import os, sys, urllib.request
+host, port, keyf = sys.argv[1], sys.argv[2], sys.argv[3]
+hdrs = {}
+if os.path.isfile(keyf):
+    try:
+        tok = open(keyf, encoding="utf-8").read().strip()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+    except OSError:
+        pass
+req = urllib.request.Request(f"http://{host}:{port}/health", headers=hdrs)
+r = urllib.request.urlopen(req, timeout=1)
+sys.exit(0 if r.status == 200 else 1)
+PY_HEALTH
 }
 
 start() {
@@ -239,7 +270,26 @@ start() {
         return 1
     fi
     mkdir -p /var/log/sos /run
+    rm -f "$KEYFILE"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 24 > "$KEYFILE" 2>/dev/null || true
+    fi
+    if [ ! -s "$KEYFILE" ] && [ -r /dev/urandom ]; then
+        dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$KEYFILE"
+        printf '\n' >> "$KEYFILE"
+    fi
+    if getent group wheel >/dev/null 2>&1; then
+        chown root:wheel "$KEYFILE" 2>/dev/null || true
+        chmod 640 "$KEYFILE" 2>/dev/null || true
+    else
+        chmod 600 "$KEYFILE" 2>/dev/null || true
+    fi
+    API_ARGS=""
+    if [ -s "$KEYFILE" ] && /usr/bin/llama-server --help 2>&1 | grep -q -- "--api-key-file"; then
+        API_ARGS="--api-key-file $KEYFILE"
+    fi
     echo "Arrancando Centinela MyKOS SOS (llama-server en ${HOST}:${PORT})..."
+    # shellcheck disable=SC2086
     setsid /usr/bin/llama-server \
         -m "$MODEL" \
         --host "$HOST" \
@@ -247,6 +297,7 @@ start() {
         -t "$THREADS" \
         -c "$CTX" \
         --alias "sos-centinela" \
+        $API_ARGS \
         >>"$LOGFILE" 2>&1 < /dev/null &
     echo $! > "$PIDFILE"
 
@@ -346,7 +397,7 @@ fi
 
 # Sincronizar aplicaciones de sos-apps (/opt/sos/apps/)
 mkdir -p "$ROOTFS/opt/sos/apps" "$ROOTFS/usr/local/bin"
-for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
+for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py sos-backup.py sos-appimage.py sos-logs.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOTFS/opt/sos/apps/$app_py"
     fi
@@ -361,6 +412,9 @@ ln -sf /opt/sos/apps/sos-viewer.py "$ROOTFS/usr/local/bin/sos-viewer"
 ln -sf /opt/sos/apps/sos-screenshot.py "$ROOTFS/usr/local/bin/sos-screenshot"
 ln -sf /opt/sos/apps/sos-archive.py "$ROOTFS/usr/local/bin/sos-archive"
 ln -sf /opt/sos/apps/sos-deb.py "$ROOTFS/usr/local/bin/sos-deb"
+ln -sf /opt/sos/apps/sos-backup.py "$ROOTFS/usr/local/bin/sos-backup"
+ln -sf /opt/sos/apps/sos-appimage.py "$ROOTFS/usr/local/bin/sos-appimage"
+ln -sf /opt/sos/apps/sos-logs.py "$ROOTFS/usr/local/bin/sos-logs"
 if [ -f "$REPO_ROOT/version.json" ]; then
     install -m 644 "$REPO_ROOT/version.json" "$ROOTFS/etc/sos-version.json"
 fi
@@ -376,24 +430,75 @@ if [ -f "$REPO_ROOT/sos-settings/sos-dm.sh" ]; then
 fi
 
 # Servicio SysVinit para sos-acpid (tapa de portátil y botón de encendido)
-mkdir -p "$ROOTFS/etc/rc.d/init.d" "$ROOTFS/etc/rc.d/rc3.d"
+mkdir -p "$ROOTFS/etc/rc.d/init.d"
 cat > "$ROOTFS/etc/rc.d/init.d/sos-acpid" << 'EOF_ACPID'
 #!/bin/sh
+### BEGIN INIT INFO
+# Provides:          sos-acpid
+# Required-Start:    $local_fs
+# Required-Stop:     $local_fs
+# Default-Start:     3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Daemon ACPI ligero MyKOS SOS (tapa y botón de encendido)
+### END INIT INFO
+
+PIDFILE="/run/sos-acpid.pid"
+BIN="/usr/local/bin/sos-acpid"
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
 case "$1" in
     start)
-        [ -x /usr/local/bin/sos-acpid ] && /usr/local/bin/sos-acpid >/dev/null 2>&1 &
+        if is_running; then
+            exit 0
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
+        [ -x "$BIN" ] && "$BIN" >/dev/null 2>&1 &
         ;;
     stop)
-        [ -f /run/sos-acpid.pid ] && kill "$(cat /run/sos-acpid.pid)" 2>/dev/null || true
+        if is_running; then
+            pid="$(cat "$PIDFILE" 2>/dev/null)"
+            kill "$pid" 2>/dev/null || true
+            i=0
+            while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+                i=$((i + 1))
+                sleep 0.2
+            done
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
         ;;
     restart)
-        "$0" stop; sleep 0.5; "$0" start
+        "$0" stop
+        "$0" start
+        ;;
+    status)
+        if is_running; then
+            echo "sos-acpid activo (PID $(cat "$PIDFILE"))"
+            exit 0
+        fi
+        echo "sos-acpid detenido"
+        exit 3
+        ;;
+    *)
+        echo "Uso: $0 {start|stop|restart|status}"
+        exit 1
         ;;
 esac
 exit 0
 EOF_ACPID
 chmod 755 "$ROOTFS/etc/rc.d/init.d/sos-acpid"
-ln -sf ../init.d/sos-acpid "$ROOTFS/etc/rc.d/rc3.d/S85sos-acpid"
+for rl in 3 4 5; do
+    mkdir -p "$ROOTFS/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "$ROOTFS/etc/rc.d/rc${rl}.d/S85sos-acpid"
+done
+for rl in 0 1 6; do
+    mkdir -p "$ROOTFS/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "$ROOTFS/etc/rc.d/rc${rl}.d/K15sos-acpid"
+done
 if [ -f "$REPO_ROOT/centinela/sos" ]; then
     install -m 755 "$REPO_ROOT/centinela/sos" "$ROOTFS/usr/bin/sos"
 fi
@@ -456,7 +561,7 @@ fi
 mkdir -p "$ROOTFS/etc/X11/xorg.conf.d"
 cat > "$ROOTFS/etc/X11/Xwrapper.config" << 'EOF_XWRAP'
 allowed_users = anybody
-needs_root_rights = yes
+needs_root_rights = auto
 EOF_XWRAP
 cat > "$ROOTFS/etc/X11/xorg.conf.d/20-nouveau-swcursor.conf" << 'EOF_NV_SWC'
 Section "OutputClass"
@@ -1109,7 +1214,7 @@ mkdir -p "$ROOTFS/usr/share/pixmaps" \
          "$ROOTFS/usr/share/icons/hicolor/64x64/apps" \
          "$ROOTFS/usr/share/icons/hicolor/128x128/apps"
 if [ -d "$ICONS_SRC" ]; then
-    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png; do
+    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png sos-backup.png sos-appimage.png sos-logs.png; do
         if [ -f "$ICONS_SRC/$ico" ]; then
             install -m 644 "$ICONS_SRC/$ico" "$ROOTFS/usr/share/pixmaps/$ico"
             install -m 644 "$ICONS_SRC/$ico" "$ROOTFS/usr/share/icons/hicolor/128x128/apps/$ico"
@@ -1210,10 +1315,55 @@ MimeType=application/vnd.debian.binary-package;application/x-deb;
 StartupNotify=true
 EOF
 
+cat > "$ROOTFS/usr/share/applications/sos-backup.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Copias de Seguridad SOS
+GenericName=Respaldos y Restauración
+Comment=Crea snapshots fechados en memorias USB o discos externos y restaura con seguridad
+Exec=/usr/local/bin/sos-backup
+Icon=/usr/share/pixmaps/sos-backup.png
+Terminal=false
+Categories=System;Utility;Archiving;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-appimage.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Integrador AppImage SOS
+GenericName=Gestor de Aplicaciones AppImage
+Comment=Verifica e integra aplicaciones .AppImage en ~/Applications y el menú de inicio
+Exec=/usr/local/bin/sos-appimage %f
+Icon=/usr/share/pixmaps/sos-appimage.png
+Terminal=false
+Categories=System;PackageManager;Utility;
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;
+StartupNotify=true
+EOF
+
+cat > "$ROOTFS/usr/share/applications/sos-logs.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Registros del Sistema SOS
+GenericName=Visor de Logs y Diagnóstico IA
+Comment=Inspecciona logs de sesión, energía, OTA y kernel con diagnóstico local de Centinela
+Exec=/usr/local/bin/sos-logs
+Icon=/usr/share/pixmaps/sos-logs.png
+Terminal=false
+Categories=System;Monitor;Utility;
+StartupNotify=true
+EOF
+
 cat > "$ROOTFS/usr/share/applications/mimeapps.list" << 'EOF'
 [Default Applications]
 application/vnd.debian.binary-package=sos-deb.desktop
 application/x-deb=sos-deb.desktop
+application/vnd.appimage=sos-appimage.desktop
+application/x-iso9660-appimage=sos-appimage.desktop
 application/zip=sos-archive.desktop
 application/x-tar=sos-archive.desktop
 application/x-compressed-tar=sos-archive.desktop
@@ -1284,17 +1434,22 @@ rm -rf "$ROOTFS/root/.bash_history" "$ROOTFS/root/.cache" "$ROOTFS/root/.mykos" 
        "$ROOTFS/root/.ssh" "$ROOTFS/root/.gnupg" "$ROOTFS/root/.gitconfig" \
        "$ROOTFS/root/.mozilla" "$ROOTFS/root/.local/share" "$ROOTFS/root/.config"
 rm -rf "$ROOTFS/etc/NetworkManager/system-connections/"*
+rm -f "$ROOTFS"/etc/ssh/ssh_host_* "$ROOTFS/var/lib/dbus/machine-id" 2>/dev/null || true
+: > "$ROOTFS/etc/machine-id"
+chmod 444 "$ROOTFS/etc/machine-id"
 
 # Limpiar configuraciones de vídeo específicas de QEMU para permitir autodetección/fbdev en cualquier PC
 rm -f "$ROOTFS/etc/X11/xorg.conf.d/20-modesetting.conf"
 
-# Crear usuario Live genérico 'sos' (sin contraseña / sudo sin clave en Live)
+# Crear usuario Live genérico 'sos' (sin contraseña / sudo sin clave en Live) y bloquear login directo de root
 mkdir -p "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/run" "$ROOTFS/tmp"
 chmod 1777 "$ROOTFS/tmp"
 chroot "$ROOTFS" /bin/bash -c "
+passwd -l root >/dev/null 2>&1 || true
 userdel -r sos 2>/dev/null || true
 useradd -m -s /bin/bash -G audio,video,input,wheel,netdev sos
 passwd -d sos >/dev/null 2>&1 || true
+[ -x /usr/bin/dbus-uuidgen ] && /usr/bin/dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
 [ -x /usr/bin/gdk-pixbuf-query-loaders ] && /usr/bin/gdk-pixbuf-query-loaders --update-cache || true
 [ -x /usr/bin/gtk-update-icon-cache ] && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 [ -x /usr/bin/gtk-update-icon-cache ] && [ -d /usr/share/icons/Adwaita ] && gtk-update-icon-cache -f -t /usr/share/icons/Adwaita 2>/dev/null || true
@@ -1315,8 +1470,20 @@ chmod 440 "$ROOTFS/etc/sudoers"
 
 mkdir -p "$ROOTFS/etc/sudoers.d"
 cat > "$ROOTFS/etc/sudoers.d/sos-wheel" << 'EOF'
+Cmnd_Alias SOS_POWER_CMDS = \
+    /usr/local/bin/sos-power-helper poweroff, \
+    /usr/local/bin/sos-power-helper reboot, \
+    /usr/local/bin/sos-power-helper suspend, \
+    /usr/local/bin/sos-power-helper brightness-set [0-9]*, \
+    /usr/local/bin/sos-power-helper wifi-recover, \
+    /usr/local/bin/sos-power-helper usb-wifi-eject, \
+    /usr/local/bin/sos-power-helper usb-mount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-umount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-scan, \
+    /usr/local/bin/sos-power-helper verify-user [a-zA-Z0-9_-]*, \
+    /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
 %wheel ALL=(ALL:ALL) ALL
-%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+%wheel ALL=(root) NOPASSWD: SOS_POWER_CMDS
 EOF
 chmod 440 "$ROOTFS/etc/sudoers.d/sos-wheel"
 

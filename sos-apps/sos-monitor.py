@@ -135,6 +135,91 @@ def read_net_bytes():
     return rx, tx
 
 
+PSEUDO_FS_SKIP = {
+    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
+    "securityfs", "pstore", "efivarfs", "mqueue", "hugetlbfs", "debugfs",
+    "tracefs", "configfs", "fusectl", "autofs", "binfmt_misc", "rpc_pipefs",
+}
+
+
+def read_mounted_filesystems(mounts_file: Path = Path("/proc/mounts")) -> list[dict]:
+    """Enumera particiones y sistemas de archivos reales montados con su espacio usado/libre."""
+    rows = []
+    seen_devs = set()
+    if not mounts_file.is_file():
+        return rows
+    try:
+        lines = mounts_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rows
+
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) < 3:
+            continue
+        dev, mp_raw, fstype = parts[0], parts[1], parts[2]
+        mp = mp_raw.replace("\\040", " ")
+        if fstype in PSEUDO_FS_SKIP and mp != "/":
+            continue
+        if not (dev.startswith("/dev/") or mp == "/" or fstype == "overlay"):
+            continue
+        dedup_key = (dev, fstype) if dev.startswith("/dev/") else (mp, fstype)
+        if dedup_key in seen_devs:
+            continue
+        try:
+            du = shutil.disk_usage(mp)
+        except OSError:
+            continue
+        if du.total <= 0:
+            continue
+        seen_devs.add(dedup_key)
+        pct = min(100.0, max(0.0, (du.used / du.total) * 100.0))
+        rows.append({
+            "device": dev,
+            "mountpoint": mp,
+            "fstype": fstype,
+            "used_gib": du.used / (1024 ** 3),
+            "free_gib": du.free / (1024 ** 3),
+            "total_gib": du.total / (1024 ** 3),
+            "percent": pct,
+        })
+    return rows
+
+
+def read_gpu_summary(drm_root: Path = Path("/sys/class/drm")) -> str:
+    """Detecta driver/temperatura GPU en /sys/class/drm sin dependencias externas."""
+    if not drm_root.is_dir():
+        return ""
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        dev_dir = card / "device"
+        if not dev_dir.is_dir():
+            continue
+        driver = ""
+        drv_link = dev_dir / "driver"
+        if drv_link.is_symlink():
+            try:
+                driver = Path(os.readlink(drv_link)).name
+            except OSError:
+                pass
+        gpu_temp = None
+        for tf in sorted(dev_dir.glob("hwmon/hwmon*/temp1_input")):
+            try:
+                val = int(tf.read_text().strip())
+                if 1000 < val < 130000:
+                    gpu_temp = val / 1000.0
+                    break
+            except Exception:
+                pass
+        if driver or gpu_temp is not None:
+            parts = [f"GPU {driver}" if driver else "GPU"]
+            if gpu_temp is not None:
+                parts.append(f"{gpu_temp:.0f} °C")
+            return " ".join(parts)
+    return ""
+
+
 def read_temperature():
     best = None
     for tz in sorted(Path("/sys/class/thermal").glob("thermal_zone*/temp")):
@@ -480,6 +565,51 @@ class SosMonitorWindow(Gtk.Window):
         svc_box.pack_start(self.svc_status, False, False, 0)
         self.nb.append_page(svc_box, Gtk.Label(label="Servicios SysVinit"))
 
+        # Pestaña 4: Discos y Particiones
+        disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        disk_box.set_border_width(14)
+
+        dtool = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dlbl = Gtk.Label(label="Particiones montadas, sistemas de archivos y memorias USB activas")
+        dlbl.set_xalign(0)
+        dtool.pack_start(dlbl, True, True, 0)
+
+        btn_dref = Gtk.Button(label="Actualizar")
+        btn_dref.connect("clicked", lambda *_: self._refresh_disks())
+        dtool.pack_start(btn_dref, False, False, 0)
+
+        btn_bkp = Gtk.Button(label="Copias de Seguridad (sos-backup)")
+        btn_bkp.get_style_context().add_class("sos-primary")
+        btn_bkp.connect("clicked", self._on_open_backup)
+        dtool.pack_start(btn_bkp, False, False, 0)
+        disk_box.pack_start(dtool, False, False, 0)
+
+        self.disk_store = Gtk.ListStore(str, str, str, str, str, str, int, str)
+        self.disk_tv = Gtk.TreeView(model=self.disk_store)
+        for title, idx, w in [
+            ("Dispositivo", 0, 145),
+            ("Punto de montaje", 1, 180),
+            ("Tipo FS", 2, 80),
+            ("Usado", 3, 95),
+            ("Libre", 4, 95),
+            ("Total", 5, 95),
+        ]:
+            r = Gtk.CellRendererText()
+            c = Gtk.TreeViewColumn(title, r, text=idx)
+            c.set_min_width(w)
+            c.set_resizable(True)
+            self.disk_tv.append_column(c)
+        rp = Gtk.CellRendererProgress()
+        cp = Gtk.TreeViewColumn("Uso %", rp, value=6, text=7)
+        cp.set_min_width(120)
+        self.disk_tv.append_column(cp)
+
+        dsc = Gtk.ScrolledWindow()
+        dsc.add(self.disk_tv)
+        disk_box.pack_start(dsc, True, True, 0)
+        self.nb.append_page(disk_box, Gtk.Label(label="Discos"))
+        self._refresh_disks()
+
     def _make_kpi_card(self, title: str):
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         card.get_style_context().add_class("sos-card")
@@ -502,6 +632,8 @@ class SosMonitorWindow(Gtk.Window):
         self._sample_resources()
         if self.nb.get_current_page() == 1 and (self._tick_count % 2 == 0):
             self._refresh_processes()
+        elif self.nb.get_current_page() == 3 and (self._tick_count % 3 == 0):
+            self._refresh_disks()
         return True
 
     def _sample_resources(self):
@@ -546,7 +678,13 @@ class SosMonitorWindow(Gtk.Window):
         self.graph_net.push(rx_kbs, tx_kbs)
 
         temp = read_temperature()
-        t_str = f"Temp CPU: {temp:.0f} °C" if temp is not None else "Sensores OK"
+        gpu_txt = read_gpu_summary()
+        sub_parts = []
+        if temp is not None:
+            sub_parts.append(f"CPU {temp:.0f} °C")
+        if gpu_txt:
+            sub_parts.append(gpu_txt)
+        t_str = " · ".join(sub_parts) if sub_parts else "Sensores OK"
         self.lbl_net_val.set_text(f"↓ {rx_kbs:.0f} · ↑ {tx_kbs:.0f} KB/s")
         self.lbl_net_sub.set_text(t_str)
 
@@ -635,6 +773,29 @@ class SosMonitorWindow(Gtk.Window):
         except Exception as exc:
             self.proc_status.set_text(f"Error al terminar PID {pid}: {exc}")
         GLib.timeout_add(400, lambda: (self._refresh_processes(), False)[1])
+
+    def _refresh_disks(self):
+        if not hasattr(self, "disk_store"):
+            return
+        self.disk_store.clear()
+        for row in read_mounted_filesystems():
+            pct_i = int(round(row["percent"]))
+            self.disk_store.append([
+                row["device"],
+                row["mountpoint"],
+                row["fstype"],
+                f"{row['used_gib']:.1f} GiB",
+                f"{row['free_gib']:.1f} GiB",
+                f"{row['total_gib']:.1f} GiB",
+                pct_i,
+                f"{pct_i} %",
+            ])
+
+    def _on_open_backup(self, _btn):
+        for b in ("/usr/local/bin/sos-backup", str(Path(__file__).resolve().parent / "sos-backup.py")):
+            if Path(b).exists():
+                subprocess.Popen([b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return
 
     def _refresh_services(self):
         self.svc_store.clear()

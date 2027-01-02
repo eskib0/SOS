@@ -65,20 +65,136 @@ if [ -f "$MNT/etc/sudoers" ]; then
 fi
 mkdir -p "$MNT/etc/sudoers.d"
 cat > "$MNT/etc/sudoers.d/sos-wheel" << 'EOF'
+Cmnd_Alias SOS_POWER_CMDS = \
+    /usr/local/bin/sos-power-helper poweroff, \
+    /usr/local/bin/sos-power-helper reboot, \
+    /usr/local/bin/sos-power-helper suspend, \
+    /usr/local/bin/sos-power-helper brightness-set [0-9]*, \
+    /usr/local/bin/sos-power-helper wifi-recover, \
+    /usr/local/bin/sos-power-helper usb-wifi-eject, \
+    /usr/local/bin/sos-power-helper usb-mount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-umount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-scan, \
+    /usr/local/bin/sos-power-helper verify-user [a-zA-Z0-9_-]*, \
+    /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
 %wheel ALL=(ALL:ALL) ALL
-%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+%wheel ALL=(root) NOPASSWD: SOS_POWER_CMDS
 EOF
 chmod 440 "$MNT/etc/sudoers.d/sos-wheel"
 
 APPS_DIR="$REPO_ROOT/sos-apps"
-if [ -f "$APPS_DIR/store.py" ]; then
-    mkdir -p "$MNT/opt/sos/apps"
-    install -m 755 "$APPS_DIR/store.py" "$MNT/opt/sos/apps/store.py"
+mkdir -p "$MNT/opt/sos/apps" "$MNT/opt/sos/bin" "$MNT/usr/bin"
+rm -f "$MNT/opt/sos/apps/appearance.py" "$MNT/opt/sos/apps/control-center.py" "$MNT/opt/sos/apps/sos-hud.py"
+for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py sos-backup.py sos-appimage.py sos-logs.py; do
+    if [ -f "$APPS_DIR/$app_py" ]; then
+        install -m 755 "$APPS_DIR/$app_py" "$MNT/opt/sos/apps/$app_py"
+    fi
+done
+ln -sf /opt/sos/apps/store.py "$MNT/usr/local/bin/sos-store"
+ln -sf /opt/sos/apps/editor.py "$MNT/usr/local/bin/sos-editor"
+ln -sf /opt/sos/apps/centinela-hud.py "$MNT/usr/local/bin/sos-centinela-hud"
+ln -sf /opt/sos/apps/sos-update.py "$MNT/usr/local/bin/sos-update"
+ln -sf /opt/sos/apps/sos-monitor.py "$MNT/usr/local/bin/sos-monitor"
+ln -sf /opt/sos/apps/sos-viewer.py "$MNT/usr/local/bin/sos-viewer"
+ln -sf /opt/sos/apps/sos-screenshot.py "$MNT/usr/local/bin/sos-screenshot"
+ln -sf /opt/sos/apps/sos-archive.py "$MNT/usr/local/bin/sos-archive"
+ln -sf /opt/sos/apps/sos-deb.py "$MNT/usr/local/bin/sos-deb"
+ln -sf /opt/sos/apps/sos-backup.py "$MNT/usr/local/bin/sos-backup"
+ln -sf /opt/sos/apps/sos-appimage.py "$MNT/usr/local/bin/sos-appimage"
+ln -sf /opt/sos/apps/sos-logs.py "$MNT/usr/local/bin/sos-logs"
+
+if [ -f "$REPO_ROOT/centinela/sos" ]; then
+    install -m 755 "$REPO_ROOT/centinela/sos" "$MNT/usr/bin/sos"
 fi
+if [ -f "$REPO_ROOT/centinela/sos-watchdog.py" ]; then
+    install -m 755 "$REPO_ROOT/centinela/sos-watchdog.py" "$MNT/opt/sos/bin/sos-watchdog.py"
+fi
+
+if [ -f "$REPO_ROOT/version.json" ]; then
+    install -m 644 "$REPO_ROOT/version.json" "$MNT/etc/sos-version.json"
+    SOS_VER="$(python3 -c "import json; print(json.load(open('$REPO_ROOT/version.json'))['version'])" 2>/dev/null || echo "13.0.8")"
+    cat > "$MNT/etc/os-release" << EOF
+NAME="MyKOS SOS"
+VERSION="${SOS_VER} (LFS 12.4)"
+ID=sos
+VERSION_ID="${SOS_VER}"
+PRETTY_NAME="MyKOS SOS ${SOS_VER} (LFS 12.4)"
+VERSION_CODENAME="soberano"
+EOF
+fi
+
+# Servicio SysVinit para sos-acpid (tapa de portátil y botón de encendido)
+mkdir -p "$MNT/etc/rc.d/init.d"
+cat > "$MNT/etc/rc.d/init.d/sos-acpid" << 'EOF_ACPID'
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          sos-acpid
+# Required-Start:    $local_fs
+# Required-Stop:     $local_fs
+# Default-Start:     3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Daemon ACPI ligero MyKOS SOS (tapa y botón de encendido)
+### END INIT INFO
+
+PIDFILE="/run/sos-acpid.pid"
+BIN="/usr/local/bin/sos-acpid"
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+case "$1" in
+    start)
+        if is_running; then
+            exit 0
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
+        [ -x "$BIN" ] && "$BIN" >/dev/null 2>&1 &
+        ;;
+    stop)
+        if is_running; then
+            pid="$(cat "$PIDFILE" 2>/dev/null)"
+            kill "$pid" 2>/dev/null || true
+            i=0
+            while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+                i=$((i + 1))
+                sleep 0.2
+            done
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
+        ;;
+    restart)
+        "$0" stop
+        "$0" start
+        ;;
+    status)
+        if is_running; then
+            echo "sos-acpid activo (PID $(cat "$PIDFILE"))"
+            exit 0
+        fi
+        echo "sos-acpid detenido"
+        exit 3
+        ;;
+    *)
+        echo "Uso: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
+exit 0
+EOF_ACPID
+chmod 755 "$MNT/etc/rc.d/init.d/sos-acpid"
+for rl in 3 4 5; do
+    mkdir -p "$MNT/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "$MNT/etc/rc.d/rc${rl}.d/S85sos-acpid"
+done
+for rl in 0 1 6; do
+    mkdir -p "$MNT/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "$MNT/etc/rc.d/rc${rl}.d/K15sos-acpid"
+done
+
 if [ -f "$APPS_DIR/editor.py" ]; then
-    mkdir -p "$MNT/opt/sos/apps"
-    install -m 755 "$APPS_DIR/editor.py" "$MNT/opt/sos/apps/editor.py"
-    ln -sf /opt/sos/apps/editor.py "$MNT/usr/local/bin/sos-editor"
     cat > "$MNT/usr/share/applications/sos-editor.desktop" << 'EOF'
 [Desktop Entry]
 Version=1.0
@@ -87,7 +203,7 @@ Name=Editor de Texto MyKOS SOS
 GenericName=Editor de Texto
 Comment=Abre y edita archivos .txt, .md, .sh, .py y configuración
 Exec=/usr/local/bin/sos-editor %F
-Icon=accessories-text-editor
+Icon=/usr/share/pixmaps/sos-editor.png
 Terminal=false
 Categories=Utility;TextEditor;
 MimeType=text/plain;text/markdown;text/x-python;application/x-shellscript;text/x-log;
@@ -100,6 +216,137 @@ EOF
         printf "[Default Applications]\ntext/plain=sos-editor.desktop;\n" > "$MNT/etc/xdg/mimeapps.list"
     fi
 fi
+
+cat > "$MNT/usr/share/applications/sos-update.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Actualizaciones SOS
+GenericName=Actualizador del Sistema
+Comment=Actualiza MyKOS SOS online desde GitHub Releases con verificación SHA-256
+Exec=/usr/local/bin/sos-update
+Icon=/usr/share/pixmaps/sos-update.png
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-monitor.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Monitor del Sistema
+GenericName=Monitor de Recursos y Servicios
+Comment=Gráficas de CPU, RAM, Red, gestor de procesos y servicios SysVinit
+Exec=/usr/local/bin/sos-monitor
+Icon=/usr/share/pixmaps/sos-monitor.png
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-viewer.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Visor de Imágenes SOS
+GenericName=Visor de Imágenes
+Comment=Abre fotos, haz zoom, rota y aplica fondos de escritorio
+Exec=/usr/local/bin/sos-viewer %f
+Icon=/usr/share/pixmaps/sos-viewer.png
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/svg+xml;image/tiff;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-screenshot.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Capturador de Pantalla
+GenericName=Captura de Pantalla
+Comment=Captura la pantalla completa o recorta un área con el ratón
+Exec=/usr/local/bin/sos-screenshot
+Icon=/usr/share/pixmaps/sos-screenshot.png
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-archive.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Gestor de Comprimidos SOS
+GenericName=Gestor de Archivos Comprimidos
+Comment=Abre, extrae y crea archivos .zip, .tar.gz, .tar.xz y .tar.zst
+Exec=/usr/local/bin/sos-archive %f
+Icon=/usr/share/pixmaps/sos-archive.png
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/gzip;application/x-xz;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-deb.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Instalador de Paquetes .deb
+GenericName=Instalador Debian para SOS
+Comment=Inspecciona, instala y desinstala paquetes .deb en MyKOS SOS
+Exec=/usr/local/bin/sos-deb %f
+Icon=/usr/share/pixmaps/sos-deb.png
+Terminal=false
+Categories=System;PackageManager;
+MimeType=application/vnd.debian.binary-package;application/x-deb;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-backup.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Copias de Seguridad SOS
+GenericName=Respaldos y Restauración
+Comment=Crea snapshots fechados en memorias USB o discos externos y restaura con seguridad
+Exec=/usr/local/bin/sos-backup
+Icon=/usr/share/pixmaps/sos-backup.png
+Terminal=false
+Categories=System;Utility;Archiving;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-appimage.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Integrador AppImage SOS
+GenericName=Gestor de Aplicaciones AppImage
+Comment=Verifica e integra aplicaciones .AppImage en ~/Applications y el menú de inicio
+Exec=/usr/local/bin/sos-appimage %f
+Icon=/usr/share/pixmaps/sos-appimage.png
+Terminal=false
+Categories=System;PackageManager;Utility;
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;
+StartupNotify=true
+EOF
+
+cat > "$MNT/usr/share/applications/sos-logs.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Registros del Sistema SOS
+GenericName=Visor de Logs y Diagnóstico IA
+Comment=Inspecciona logs de sesión, energía, OTA y kernel con diagnóstico local de Centinela
+Exec=/usr/local/bin/sos-logs
+Icon=/usr/share/pixmaps/sos-logs.png
+Terminal=false
+Categories=System;Monitor;Utility;
+StartupNotify=true
+EOF
+chmod 644 "$MNT/usr/share/applications"/sos-*.desktop
 
 # Unificar Centro de Control y Apariencia en sos-settings moderno
 ln -sf /usr/local/bin/sos-settings "$MNT/usr/local/bin/sos-control-center"
@@ -187,8 +434,17 @@ StartupNotify=false
 EOF
 chmod 644 "$MNT/usr/share/applications/sos-app-menu.desktop"
 
-# Logos MyKOS SOS (M pequeña del sistema + banner de arranque)
+# Logos e iconos propios MyKOS SOS (M pequeña del sistema + iconos de apps + banner de arranque)
 ASSETS_DIR="$SCRIPT_DIR/assets"
+ICONS_SRC="$ASSETS_DIR/icons"
+if [ -d "$ICONS_SRC" ]; then
+    mkdir -p "$MNT/usr/share/pixmaps" "$MNT/usr/share/icons/hicolor/128x128/apps" "$MNT/usr/share/icons/hicolor/64x64/apps"
+    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png sos-backup.png sos-appimage.png sos-logs.png; do
+        [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$MNT/usr/share/pixmaps/$ico"
+        [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$MNT/usr/share/icons/hicolor/128x128/apps/$ico"
+        [ -f "$ICONS_SRC/64x64/$ico" ] && install -m 644 "$ICONS_SRC/64x64/$ico" "$MNT/usr/share/icons/hicolor/64x64/apps/$ico"
+    done
+fi
 if [ -f "$ASSETS_DIR/mykos-sos.png" ]; then
     mkdir -p "$MNT/usr/share/pixmaps" "$MNT/usr/share/icons/hicolor/256x256/apps"
     install -m 644 "$ASSETS_DIR/mykos-sos.png" "$MNT/usr/share/pixmaps/mykos-sos.png"

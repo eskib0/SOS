@@ -180,18 +180,38 @@ def _zero_gpt_mbr_headers(disk: str, log):
         log(f"[WARN] No se pudo limpiar cabeceras con I/O directo en {disk}: {exc}")
 
 
+def _device_belongs_to_disk(dev_path: str, disk: str) -> bool:
+    """Comprueba con frontera exacta de partición si dev_path pertenece al disco físico `disk` (evita sda vs sdaa)."""
+    if not dev_path or not disk:
+        return False
+    if dev_path == disk:
+        return True
+    if not dev_path.startswith(disk):
+        return False
+    suffix = dev_path[len(disk):]
+    if disk[-1].isdigit():
+        return suffix.startswith("p") and suffix[1:].isdigit()
+    return suffix.isdigit()
+
+
 def _release_target_disk(disk: str, mnt: Path, log):
-    """Libera cualquier montaje, swap, proceso o tabla previa del kernel sobre el disco destino antes de particionar."""
+    """Libera únicamente montajes, swap, holders y particiones pertenecientes al disco destino antes de particionar."""
     q_disk = shlex.quote(disk)
 
-    # 1. Desactivar swap global y específica del disco destino
-    run_cmd("swapoff -a 2>/dev/null || true")
+    # 1. Desactivar únicamente particiones swap pertenecientes al disco destino (sin tocar otros discos del equipo)
     try:
         if Path("/proc/swaps").exists():
             for ln in Path("/proc/swaps").read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
                 parts = ln.split()
-                if parts and (parts[0] == disk or parts[0].startswith(disk)):
-                    run_cmd(["swapoff", parts[0]])
+                if not parts:
+                    continue
+                sw_dev = parts[0]
+                try:
+                    real_sw = os.path.realpath(sw_dev) if sw_dev.startswith("/dev/") else sw_dev
+                except OSError:
+                    real_sw = sw_dev
+                if _device_belongs_to_disk(sw_dev, disk) or _device_belongs_to_disk(real_sw, disk):
+                    run_cmd(["swapoff", sw_dev])
     except OSError:
         pass
 
@@ -210,7 +230,7 @@ def _release_target_disk(disk: str, mnt: Path, log):
                     real_src = os.path.realpath(src_dev) if src_dev.startswith("/dev/") else src_dev
                 except OSError:
                     real_src = src_dev
-                if src_dev == disk or src_dev.startswith(disk) or real_src == disk or real_src.startswith(disk):
+                if _device_belongs_to_disk(src_dev, disk) or _device_belongs_to_disk(real_src, disk):
                     mounted_targets.append((src_dev, mp))
     except OSError:
         pass
@@ -226,11 +246,13 @@ def _release_target_disk(disk: str, mnt: Path, log):
             if not ok_u:
                 run_cmd(["umount", "-l", mp])
 
-    # 3. Cerrar posibles contenedores LVM / dmraid / mdadm sobre el disco si existieran esas utilidades
-    if shutil.which("vgchange"):
-        run_cmd("vgchange -an 2>/dev/null || true")
-    if shutil.which("dmsetup"):
-        run_cmd("dmsetup remove_all 2>/dev/null || true")
+    # 3. Cerrar únicamente holders dm/mdadm asociados al propio disco destino en /sys/block/<disk>
+    disk_base = Path(disk).name
+    sys_disk = Path("/sys/block") / disk_base
+    if shutil.which("dmsetup") and sys_disk.is_dir():
+        holders = sorted(sys_disk.glob("**/holders/*"), reverse=True)
+        for h in holders:
+            run_cmd(["dmsetup", "remove", h.name])
     if shutil.which("mdadm"):
         run_cmd(
             f"for p in {q_disk}[0-9]* {q_disk}p[0-9]* ; do "
@@ -599,12 +621,24 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
             sudoers_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.chmod(sudoers_file, 0o440)
 
-        # Asegurar sudo y energía para grupo wheel en el disco instalado
+        # Asegurar sudo y energía con subcomandos acotados para grupo wheel en el disco instalado
         wheel_sudo = mnt / "etc" / "sudoers.d" / "sos-wheel"
         wheel_sudo.parent.mkdir(parents=True, exist_ok=True)
         wheel_sudo.write_text(
+            "Cmnd_Alias SOS_POWER_CMDS = \\\n"
+            "    /usr/local/bin/sos-power-helper poweroff, \\\n"
+            "    /usr/local/bin/sos-power-helper reboot, \\\n"
+            "    /usr/local/bin/sos-power-helper suspend, \\\n"
+            "    /usr/local/bin/sos-power-helper brightness-set [0-9]*, \\\n"
+            "    /usr/local/bin/sos-power-helper wifi-recover, \\\n"
+            "    /usr/local/bin/sos-power-helper usb-wifi-eject, \\\n"
+            "    /usr/local/bin/sos-power-helper usb-mount [a-z0-9]*, \\\n"
+            "    /usr/local/bin/sos-power-helper usb-umount [a-z0-9]*, \\\n"
+            "    /usr/local/bin/sos-power-helper usb-scan, \\\n"
+            "    /usr/local/bin/sos-power-helper verify-user [a-zA-Z0-9_-]*, \\\n"
+            "    /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown\n"
             "%wheel ALL=(ALL:ALL) ALL\n"
-            "%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown\n",
+            "%wheel ALL=(root) NOPASSWD: SOS_POWER_CMDS\n",
             encoding="utf-8",
         )
         os.chmod(wheel_sudo, 0o440)
@@ -668,6 +702,14 @@ def execute_install_worker(disk: str, user: str, passwd: str, host: str, emit_st
 
         chroot_user_script = f"""
 set -e
+passwd -l root >/dev/null 2>&1 || true
+rm -f /etc/ssh/ssh_host_* /var/lib/dbus/machine-id /etc/machine-id 2>/dev/null || true
+if [ -x /usr/bin/dbus-uuidgen ]; then
+    /usr/bin/dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+elif [ -r /proc/sys/kernel/random/uuid ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true
+fi
+[ -f /etc/machine-id ] && chmod 444 /etc/machine-id || true
 userdel -r sos 2>/dev/null || true
 groupdel sos 2>/dev/null || true
 if id {shlex.quote(user)} >/dev/null 2>&1; then

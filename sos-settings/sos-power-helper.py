@@ -9,15 +9,111 @@ import ctypes
 import ctypes.util
 import fcntl
 import hmac
+import json
 import os
 import pwd
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+FAILLOCK_FILE = Path("/var/lib/sos/faillock.json")
+FAILLOCK_WINDOW_SEC = 900
+
+
+def compute_faillock_delay(fails: int) -> int:
+    if fails >= 8:
+        return 300
+    if fails >= 5:
+        return 60
+    if fails >= 3:
+        return 15
+    return 0
+
+
+def faillock_check(username: str, faillock_file: Path = FAILLOCK_FILE, now: float | None = None) -> int:
+    """Devuelve segundos restantes de bloqueo anti-fuerza bruta para username (0 si permitido)."""
+    now_ts = time.time() if now is None else float(now)
+    if not faillock_file.is_file():
+        return 0
+    try:
+        data = json.loads(faillock_file.read_text(encoding="utf-8"))
+        entry = data.get(username) if isinstance(data, dict) else None
+        if not isinstance(entry, dict):
+            return 0
+        locked_until = float(entry.get("locked_until", 0.0))
+        if now_ts < locked_until:
+            return max(1, int(locked_until - now_ts) + 1)
+    except Exception:
+        return 0
+    return 0
+
+
+def faillock_record(username: str, success: bool, faillock_file: Path = FAILLOCK_FILE, now: float | None = None) -> int:
+    """Registra éxito o fallo de autenticación en /var/lib/sos/faillock.json (0600) con flock exclusivo."""
+    now_ts = time.time() if now is None else float(now)
+    try:
+        faillock_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(faillock_file.parent, 0o700)
+        except OSError:
+            pass
+        lock_path = faillock_file.parent / ".faillock.lock"
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            data = {}
+            if faillock_file.is_file():
+                try:
+                    loaded = json.loads(faillock_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+
+            delay = 0
+            if success:
+                data.pop(username, None)
+            else:
+                prev = data.get(username) if isinstance(data.get(username), dict) else {}
+                last_fail = float(prev.get("last_fail", 0.0))
+                fails = int(prev.get("fails", 0))
+                if now_ts - last_fail > FAILLOCK_WINDOW_SEC:
+                    fails = 0
+                fails += 1
+                delay = compute_faillock_delay(fails)
+                data[username] = {
+                    "fails": fails,
+                    "last_fail": now_ts,
+                    "locked_until": (now_ts + delay) if delay > 0 else 0.0,
+                }
+
+            fd, tmp_name = tempfile.mkstemp(prefix=".faillock-", dir=str(faillock_file.parent))
+            try:
+                os.write(fd, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_name, faillock_file)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            return delay
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+    except OSError:
+        return 0
 
 
 def _load_libcrypt():
@@ -50,20 +146,34 @@ def _is_live_session(
         return False
 
 
-def verify_user(username: str, password: str) -> bool:
+def verify_user_detailed(
+    username: str,
+    password: str,
+    faillock_file: Path | None = FAILLOCK_FILE,
+) -> tuple[bool, int]:
+    """Verifica credenciales aplicando faillock persistente. Devuelve (ok, segundos_bloqueo)."""
+    if not username or not __import__("re").fullmatch(r"[a-zA-Z0-9_-]{1,32}", username):
+        return False, 0
+
     # Si se invoca vía sudo, únicamente permitir verificar la identidad del propio SUDO_USER llamante (o root)
     sudo_caller = os.environ.get("SUDO_USER", "").strip()
     if sudo_caller and sudo_caller != "root" and username != sudo_caller:
-        return False
+        return False, 0
+
+    use_lock = faillock_file is not None and (os.geteuid() == 0 or faillock_file != FAILLOCK_FILE)
+    if use_lock:
+        rem = faillock_check(username, faillock_file=faillock_file)
+        if rem > 0:
+            return False, rem
 
     try:
         pwd.getpwnam(username)
     except KeyError:
-        return False
+        return False, 0
 
     shadow_path = Path("/etc/shadow")
     if not shadow_path.exists():
-        return False
+        return False, 0
 
     shadow_hash = None
     for line in shadow_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -73,19 +183,35 @@ def verify_user(username: str, password: str) -> bool:
             break
 
     if shadow_hash is None or shadow_hash in ("!", "*", "!!", "!*"):
-        return False
+        return False, 0
     if shadow_hash == "":
-        return bool(username == "sos" and _is_live_session())
+        ok_live = bool(username == "sos" and _is_live_session())
+        if use_lock:
+            delay = faillock_record(username, ok_live, faillock_file=faillock_file)
+            return ok_live, (0 if ok_live else delay)
+        return ok_live, 0
     if not password:
-        return False
+        if use_lock:
+            delay = faillock_record(username, False, faillock_file=faillock_file)
+            return False, delay
+        return False, 0
 
     lib = _load_libcrypt()
     if lib is None:
-        return False
+        return False, 0
     computed = lib.crypt(password.encode("utf-8"), shadow_hash.encode("utf-8"))
     if not computed:
-        return False
-    return hmac.compare_digest(computed.decode("utf-8", errors="replace"), shadow_hash)
+        return False, 0
+    ok = hmac.compare_digest(computed.decode("utf-8", errors="replace"), shadow_hash)
+    if use_lock:
+        delay = faillock_record(username, ok, faillock_file=faillock_file)
+        return ok, (0 if ok else delay)
+    return ok, 0
+
+
+def verify_user(username: str, password: str, faillock_file: Path | None = FAILLOCK_FILE) -> bool:
+    ok, _wait = verify_user_detailed(username, password, faillock_file=faillock_file)
+    return ok
 
 
 # IDs USB conocidos de antenas Wi-Fi "Driver-Free / ZeroCD" que arrancan como CD-ROM virtual
@@ -336,7 +462,7 @@ def usb_mount(dev: str) -> int:
         target = user_media / f"{label}_{n}"
     target.mkdir(parents=True, exist_ok=True)
 
-    base_opts = "nosuid,nodev,noatime"
+    base_opts = "nosuid,nodev,noexec,noatime"
     if fstype in ("vfat", "exfat"):
         opts = f"{base_opts},uid={uid},gid={gid},fmask=0133,dmask=0022,utf8"
         fs_arg = fstype
@@ -367,8 +493,9 @@ def usb_mount(dev: str) -> int:
     # Abrir Thunar en la sesión del usuario mostrando el USB recién montado
     try:
         home = pwd.getpwnam(user).pw_dir
+        rt_dir = f"/run/user/{uid}" if Path(f"/run/user/{uid}").is_dir() else f"/tmp/runtime-{uid}"
         env = {"DISPLAY": ":0", "XAUTHORITY": f"{home}/.Xauthority", "HOME": home, "USER": user,
-               "PATH": "/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/tmp/runtime-{uid}"}
+               "PATH": "/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": rt_dir}
         if uid != 0 and Path("/usr/bin/thunar").exists():
             def _drop():
                 os.setgid(gid)
@@ -515,28 +642,36 @@ def set_brightness(pct_str: str, backlight_root: Path = Path("/sys/class/backlig
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or len(sys.argv) > 3:
         return 2
     action = sys.argv[1].strip()
     if action in ("poweroff", "reboot", "suspend"):
+        if len(sys.argv) != 2:
+            return 2
         return do_power(action)
-    if action == "brightness-set" and len(sys.argv) >= 3:
+    if action == "brightness-set" and len(sys.argv) == 3:
         return set_brightness(sys.argv[2].strip())
-    if action == "wifi-recover":
+    if action == "wifi-recover" and len(sys.argv) == 2:
         return recover_wifi()
-    if action == "usb-wifi-eject":
+    if action == "usb-wifi-eject" and len(sys.argv) == 2:
         eject_usb_wifi_zerocd()
         return 0
-    if action == "usb-mount" and len(sys.argv) >= 3:
+    if action == "usb-mount" and len(sys.argv) == 3:
         return usb_mount(sys.argv[2].strip())
-    if action == "usb-umount" and len(sys.argv) >= 3:
+    if action == "usb-umount" and len(sys.argv) == 3:
         return usb_umount(sys.argv[2].strip())
-    if action == "usb-scan":
+    if action == "usb-scan" and len(sys.argv) == 2:
         return usb_scan()
-    if action == "verify-user" and len(sys.argv) >= 3:
+    if action == "verify-user" and len(sys.argv) == 3:
         username = sys.argv[2].strip()
         password = sys.stdin.readline().rstrip("\r\n")
-        return 0 if verify_user(username, password) else 1
+        ok, wait_s = verify_user_detailed(username, password)
+        if ok:
+            return 0
+        if wait_s > 0:
+            print(f"LOCKED:{wait_s}", file=sys.stderr)
+            return 3
+        return 1
     return 2
 
 

@@ -1,13 +1,13 @@
 # <span translate="no">MyKOS SOS</span> — Sistema Operativo Soberano
 
-> **"Tu Máquina, Tus Reglas."** · **Versión actual: `v13.0.8` (`soberano`)**  
+> **"Tu Máquina, Tus Reglas."** · **Versión actual: `v13.1.0` (`soberano`)**  
 > Capa completa de escritorio, instalador, configuración de kernel (KMS nativo por defecto), asistente técnico local (**Centinela IA**) y sistema de actualizaciones firmadas (**Ed25519 + SHA-256**) construida sobre **Linux From Scratch 12.4 (SysVinit, cero `systemd`)** con compatibilidad universal `x86-64` baseline.
 
 ---
 
 ## Alcance Transparente de este Repositorio
 
-Este repositorio contiene **toda la capa propia de software de MyKOS SOS** (~18.000 líneas en Python 3, GTK3/Cairo y Bash), auditada y sin dependencias propietarias:
+Este repositorio contiene **toda la capa propia de software de MyKOS SOS** (~22.000 líneas en Python 3, GTK3/Cairo y Bash), auditada y sin dependencias propietarias:
 
 - **Qué incluye este repositorio:** toda la suite gráfica nativa (`sos-apps/` y `sos-settings/`), el gestor de sesión y bloqueo (`sos-dm.sh` + `sos-login.py`), el instalador en disco duro (`sos-installer.py`), el empaquetador de ISO Live (`build-iso.sh`), el motor CLI y watchdog del Centinela (`centinela/`), el fragmento de drivers universales del kernel (`kernel/`), la clave pública oficial **Ed25519** de verificación OTA (`tools/sos-release-ed25519.pub`) y la suite de pruebas automatizadas (`tests/`).
 - **Qué reside fuera del repositorio Git (taller local / Releases):**
@@ -25,23 +25,26 @@ SOS/
 │   ├── build-iso.sh            # Empaquetador Live con initramfs UAS/NVMe/MMC y SquashFS XZ
 │   └── sos-installer.py        # Instalador GTK3 + worker root con validación estricta y unsquashfs
 ├── sos-apps/                   # Suite de aplicaciones nativas MyKOS SOS (Python 3 + GTK3)
-│   ├── sos-update.py           # Actualizador OTA (firma Ed25519 + SHA-256 + backup/rollback atómico)
+│   ├── sos-update.py           # Actualizador OTA (Ed25519 + SHA-256 + escritura atómica mkstemp + rollback uid/gid/mode)
+│   ├── sos-backup.py           # Copias de seguridad soberanas en USB/discos externos (snapshots + restauración guiada)
+│   ├── sos-appimage.py         # Integrador nativo .AppImage (verificación ELF x86-64/SHA-256 + ~/Applications + menú)
+│   ├── sos-logs.py             # Visor unificado de registros SysVinit/X11/OTA/Kernel con diagnóstico de Centinela IA
 │   ├── sos-deb.py              # Instalador nativo .deb con auditoría tar, multiarch LFS y ldd
-│   ├── sos-monitor.py          # Monitor Cairo en vivo de CPU/RAM/Red, procesos y servicios SysVinit
+│   ├── sos-monitor.py          # Monitor Cairo en vivo de CPU/RAM/Red/GPU, procesos, servicios SysVinit y Discos
 │   ├── sos-viewer.py           # Visor de imágenes con zoom, rotación y selector de fondo XFCE
 │   ├── sos-screenshot.py       # Capturador de pantalla completa y recorte interactivo de área
 │   ├── sos-archive.py          # Gestor seguro de comprimidos (.zip, .tar.gz, .tar.xz, .tar.bz2, .tar.zst)
-│   ├── store.py                # Tienda de Software MyKOS SOS (Flathub + Capa Superior MyKOS)
-│   ├── centinela-hud.py        # Interfaz gráfica del asistente local Centinela SOS
+│   ├── store.py                # Tienda de Software MyKOS SOS (Flathub + AppImage + Capa Superior MyKOS)
+│   ├── centinela-hud.py        # Interfaz gráfica de Centinela SOS con estado en vivo del motor llama-server
 │   └── editor.py               # Editor ligero de texto y código
 ├── sos-settings/               # Gestor de sesión X11, greeter y Centro de Configuración
-│   ├── sos-dm.sh               # Display Manager sobre Xorg único con cookie Xauthority 0600 aleatoria
-│   ├── sos-login.py            # Inicio y bloqueo de sesión (libcrypt + protección anti-fuerza bruta)
-│   ├── sos-acpid.py            # Daemon ACPI ligero SysVinit (tapa portátil y botón físico de encendido)
-│   ├── sos-idle-lock.py        # Watcher X11 de bloqueo automático por inactividad
-│   ├── sos-power-helper.py     # Helper privilegiado acotado (apagado, reinicio, suspensión mem/freeze, brillo, USB/Wi-Fi)
+│   ├── sos-dm.sh               # Display Manager sobre Xorg único (/run/user/UID + cookie Xauthority 0600 anti-symlink)
+│   ├── sos-login.py            # Inicio y bloqueo de sesión (libcrypt + faillock persistente anti-fuerza bruta)
+│   ├── sos-acpid.py            # Daemon ACPI ligero SysVinit con singleton flock (tapa portátil, power y sleep)
+│   ├── sos-idle-lock.py        # Watcher X11 de bloqueo por inactividad con relanzado automático anti-pkill
+│   ├── sos-power-helper.py     # Helper privilegiado con subcomandos acotados en sudoers, USB noexec y faillock
 │   ├── sos-power-menu.py       # Menú gráfico de energía SysVinit con fallback real, bloqueo previo y log de errores
-│   ├── sos-settings.py         # Centro de Configuración (Wi-Fi, Multi-monitor 3+/Hz/KMS, Salidas/Perfiles HDMI, Batería/Brillo/ACPI, Zona horaria/RTC UTC)
+│   ├── sos-settings.py         # Centro de Configuración (Wi-Fi, Multi-monitor 3+/Hz/rotación/off, Audio HDMI, DPMS/ACPI, RTC UTC)
 │   ├── sos-app-menu.py         # Menú de inicio cristal oscuro (ejecución directa sin shell=True)
 │   ├── sos-calendar-panel.py   # Calendario desplegable con volumen, selector de salida de audio, brillo, batería y red
 │   ├── install.sh              # Instalador local de la suite sos-settings

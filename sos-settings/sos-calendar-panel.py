@@ -327,7 +327,78 @@ def list_audio_outputs(backend):
     return items, default_id
 
 
-def set_audio_output(backend, sink_id):
+def save_audio_output_autostart(backend, sink_id, sink_label="", cfg_dir=None, autostart_dir=None):
+    """Persiste la salida de audio elegida desde el panel del reloj para conservarla tras reiniciar."""
+    if not sink_id or backend not in ("pactl", "wpctl"):
+        return
+    try:
+        import shlex as _shlex
+        cdir = Path(cfg_dir) if cfg_dir is not None else (Path.home() / ".config" / "mykos-sos")
+        adir = Path(autostart_dir) if autostart_dir is not None else (Path.home() / ".config" / "autostart")
+        cdir.mkdir(parents=True, exist_ok=True)
+        state_file = cdir / "audio-default.json"
+        state = {}
+        if state_file.is_file():
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                state = {}
+        backend_label = "PulseAudio/PipeWire" if backend == "pactl" else "PipeWire (wpctl)"
+        state["backend"] = backend_label
+        state["sink"] = sink_id
+        if sink_label:
+            state["sink_label"] = sink_label
+        state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        lines = [
+            "#!/bin/sh",
+            'mkdir -p "$HOME/.cache"',
+            'exec >> "$HOME/.cache/sos-audio.log" 2>&1',
+            "for _try in 1 2 3 4 5; do",
+            "    sleep 1",
+        ]
+        if backend == "pactl":
+            if state.get("card") and state.get("profile"):
+                lines.append(
+                    f"    pactl set-card-profile {_shlex.quote(state['card'])} {_shlex.quote(state['profile'])} >/dev/null 2>&1 || true"
+                )
+                lines.append("    sleep 0.5")
+            lines.append(f"    if pactl set-default-sink {_shlex.quote(sink_id)} >/dev/null 2>&1; then exit 0; fi")
+        else:
+            s_lbl = _shlex.quote(sink_label or "")
+            s_id = _shlex.quote(sink_id)
+            lines.append(
+                f"    RESOLVED_ID=$(python3 -c 'import re,subprocess,sys; lbl=sys.argv[1]; fb=sys.argv[2]; "
+                f"out=subprocess.check_output([\"wpctl\",\"status\"],text=True); in_s=False\n"
+                f"for ln in out.splitlines():\n"
+                f"    if \"Sinks:\" in ln: in_s=True; continue\n"
+                f"    if in_s and any(k in ln for k in (\"Sources:\",\"Filters:\",\"Streams:\")): break\n"
+                f"    m=re.search(r\"(\\d+)\\.\\s+(.+?)(?:\\s+\\[vol:|$)\", ln) if in_s else None\n"
+                f"    if m and lbl and lbl.lower() in m.group(2).strip().lower(): print(m.group(1)); sys.exit(0)\n"
+                f"print(fb)' {s_lbl} {s_id} 2>/dev/null)"
+            )
+            lines.append('    if [ -n "$RESOLVED_ID" ] && wpctl set-default "$RESOLVED_ID" >/dev/null 2>&1; then exit 0; fi')
+        lines.append("done")
+
+        script_path = cdir / "audio-default.sh"
+        script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(script_path, 0o755)
+
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "sos-audio-default.desktop").write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=MyKOS SOS Audio Output\n"
+            f'Exec="{script_path}"\n'
+            "OnlyShowIn=XFCE;\n"
+            "X-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def set_audio_output(backend, sink_id, sink_label=""):
     if not sink_id:
         return
     try:
@@ -340,8 +411,11 @@ def set_audio_output(backend, sink_id):
                         parts = ln.split()
                         if parts and parts[0].isdigit():
                             subprocess.run(["pactl", "move-sink-input", parts[0], sink_id], capture_output=True, timeout=2)
+                save_audio_output_autostart(backend, sink_id, sink_label=sink_label)
         elif backend == "wpctl":
-            subprocess.run(["wpctl", "set-default", sink_id], capture_output=True, timeout=2)
+            r = subprocess.run(["wpctl", "set-default", sink_id], capture_output=True, timeout=2)
+            if r.returncode == 0:
+                save_audio_output_autostart(backend, sink_id, sink_label=sink_label)
     except Exception:
         pass
 
@@ -1159,8 +1233,9 @@ class CalendarPanelWindow(Gtk.Window):
         if self._audio_backend is None:
             self._audio_backend = detect_audio_backend()
         sink_id = combo.get_active_id()
+        sink_label = (combo.get_active_text() or "").strip()
         if self._audio_backend and sink_id:
-            set_audio_output(self._audio_backend, sink_id)
+            set_audio_output(self._audio_backend, sink_id, sink_label=sink_label)
             self._last_audio_sinks = None
 
     def _on_dnd_toggled(self, sw, _param):

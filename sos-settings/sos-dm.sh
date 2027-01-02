@@ -65,23 +65,34 @@ if [[ "$RESULT_LINE" == LOGIN:* ]]; then
         USER_HOME="$(getent passwd "$LOGIN_USER" 2>/dev/null | cut -d: -f6)"
         [ -z "$USER_HOME" ] && USER_HOME="/home/$LOGIN_USER"
 
-        mkdir -p "/tmp/runtime-${USER_UID}"
-        chown "${USER_UID}:${USER_GID}" "/tmp/runtime-${USER_UID}"
-        chmod 700 "/tmp/runtime-${USER_UID}"
+        # XDG_RUNTIME_DIR seguro en /run/user/$UID (tmpfs root-owned, sin carreras CWE-59 en /tmp)
+        mkdir -p -m 0755 /run/user
+        RUNTIME_DIR="/run/user/${USER_UID}"
+        if [ -L "$RUNTIME_DIR" ]; then
+            rm -f "$RUNTIME_DIR"
+        fi
+        mkdir -p "$RUNTIME_DIR"
+        chown -h "${USER_UID}:${USER_GID}" "$RUNTIME_DIR"
+        chmod 700 "$RUNTIME_DIR"
 
-        if [ -f "$DM_AUTH" ]; then
-            cp -f "$DM_AUTH" "$USER_HOME/.Xauthority"
-            chown "${USER_UID}:${USER_GID}" "$USER_HOME/.Xauthority"
-            chmod 600 "$USER_HOME/.Xauthority"
-            cp -f "$DM_AUTH" /root/.Xauthority 2>/dev/null || true
+        if [ -f "$DM_AUTH" ] && [ -d "$USER_HOME" ] && [ ! -L "$USER_HOME" ]; then
+            [ -L "$USER_HOME/.Xauthority" ] && rm -f "$USER_HOME/.Xauthority"
+            cp -f --remove-destination "$DM_AUTH" "$USER_HOME/.Xauthority"
+            chown -h "${USER_UID}:${USER_GID}" "$USER_HOME/.Xauthority"
+            [ ! -L "$USER_HOME/.Xauthority" ] && chmod 600 "$USER_HOME/.Xauthority"
+        fi
+        if [ -f "$DM_AUTH" ] && [ -d /root ] && [ ! -L /root ]; then
+            [ -L /root/.Xauthority ] && rm -f /root/.Xauthority
+            cp -f --remove-destination "$DM_AUTH" /root/.Xauthority 2>/dev/null || true
+            chmod 600 /root/.Xauthority 2>/dev/null || true
         fi
 
-        touch "/tmp/.sos-autostartx-${USER_UID}"
-        chown "${USER_UID}:${USER_GID}" "/tmp/.sos-autostartx-${USER_UID}" 2>/dev/null || true
-        rm -f "/tmp/.sos-logout-${USER_UID}"
+        # Crear marcador autostartx como el propio usuario sin seguir symlinks en /tmp
+        rm -f "/tmp/.sos-autostartx-${USER_UID}" "/tmp/.sos-logout-${USER_UID}"
+        su -s /bin/sh "$LOGIN_USER" -c 'umask 077 && : > "$1"' -- "/tmp/.sos-autostartx-${USER_UID}" 2>/dev/null || true
 
         echo "[sos-dm] Abriendo escritorio XFCE para '${LOGIN_USER}' sobre DISPLAY=${DISPLAY:-:0}..."
-        su - "$LOGIN_USER" -c "export DISPLAY='${DISPLAY:-:0}' XAUTHORITY='${USER_HOME}/.Xauthority' XDG_RUNTIME_DIR='/tmp/runtime-${USER_UID}'; exec /bin/sh '${USER_HOME}/.xinitrc'"
+        su - "$LOGIN_USER" -c "export DISPLAY='${DISPLAY:-:0}' XAUTHORITY='${USER_HOME}/.Xauthority' XDG_RUNTIME_DIR='${RUNTIME_DIR}'; exec /bin/sh '${USER_HOME}/.xinitrc'"
         echo "[sos-dm] Sesión de '${LOGIN_USER}' finalizada."
     fi
 fi

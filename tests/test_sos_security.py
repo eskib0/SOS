@@ -581,6 +581,340 @@ class TestMyKOSSOSSecurityAndIntegrity(unittest.TestCase):
             self.assertIn("sos-acpid", src)
             self.assertIn("sos-idle-lock", src)
 
+    def test_22_dpms_persistence_acpid_pid_guard_rollback_os_release_and_deploy_sync(self):
+        import json as _json
+
+        # 1) Persistencia autostart de DPMS en PowerPanel (sos-settings.py)
+        settings_path = REPO_ROOT / "sos-settings" / "sos-settings.py"
+        settings_src = settings_path.read_text(encoding="utf-8")
+        tree = ast.parse(settings_src)
+        dpms_fn = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "PowerPanel":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "write_dpms_autostart":
+                        item.decorator_list = []
+                        mod_ast = ast.Module(body=[item], type_ignores=[])
+                        ns = {"Path": Path}
+                        exec(compile(mod_ast, str(settings_path), "exec"), ns)
+                        dpms_fn = ns["write_dpms_autostart"]
+        self.assertIsNotNone(dpms_fn, "Falta PowerPanel.write_dpms_autostart en sos-settings.py")
+        with tempfile.TemporaryDirectory() as td:
+            adir = Path(td) / "autostart"
+            desk_on = dpms_fn(900, autostart_dir=adir)
+            txt_on = desk_on.read_text(encoding="utf-8")
+            self.assertIn("+dpms", txt_on)
+            self.assertIn("dpms 900 900 900", txt_on)
+            desk_off = dpms_fn(0, autostart_dir=adir)
+            txt_off = desk_off.read_text(encoding="utf-8")
+            self.assertIn("xset s off -dpms", txt_off)
+        self.assertIn("self.write_dpms_autostart(secs)", settings_src)
+
+        # 2) Guardia de instancia única en sos-acpid + runlevels S85 (3,4,5) y K15 (0,1,6)
+        acpid = load_module("sos_acpid_pid_mod", REPO_ROOT / "sos-settings" / "sos-acpid.py")
+        parent_pid = os.getppid()
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td)
+            pid_f = tpath / "sos-acpid.pid"
+            proc_d = tpath / "proc"
+            # PID muerto -> False
+            pid_f.write_text("99999999\n", encoding="utf-8")
+            self.assertFalse(acpid.is_already_running(pid_f, proc_root=proc_d))
+            # PID vivo pero de otro proceso distinto -> False
+            (proc_d / str(parent_pid)).mkdir(parents=True)
+            (proc_d / str(parent_pid) / "cmdline").write_bytes(b"/bin/bash\x00")
+            pid_f.write_text(f"{parent_pid}\n", encoding="utf-8")
+            self.assertFalse(acpid.is_already_running(pid_f, proc_root=proc_d))
+            # PID vivo correspondiente a sos-acpid -> True
+            (proc_d / str(parent_pid) / "cmdline").write_bytes(b"/usr/bin/python3\x00/usr/local/bin/sos-acpid\x00")
+            self.assertTrue(acpid.is_already_running(pid_f, proc_root=proc_d))
+
+        for rel in ("sos-iso/build-iso.sh", "tools/build-release.sh", "sos-settings/deploy-lfs.sh"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("is_running()", src, f"Falta guardia is_running() de sos-acpid en {rel}")
+            self.assertIn("for rl in 3 4 5", src, f"Faltan runlevels 3 4 5 para sos-acpid en {rel}")
+            self.assertIn("K15sos-acpid", src, f"Falta parada K15sos-acpid en {rel}")
+
+        # 3) sos-update restaura tanto /etc/sos-version.json como /etc/os-release en rollback
+        upd = self.sos_update
+        with tempfile.TemporaryDirectory() as td:
+            vf = Path(td) / "sos-version.json"
+            orf = Path(td) / "os-release"
+            upd.write_version_metadata("13.0.8", version_file=vf, os_release_file=orf)
+            self.assertIn('VERSION_ID="13.0.8"', orf.read_text(encoding="utf-8"))
+            upd.write_version_metadata("13.0.7", version_file=vf, os_release_file=orf)
+            vdata = _json.loads(vf.read_text(encoding="utf-8"))
+            self.assertEqual(vdata["version"], "13.0.7")
+            self.assertEqual(vdata["codename"], "soberano")
+            self.assertIn('VERSION_ID="13.0.7"', orf.read_text(encoding="utf-8"))
+            self.assertIn('PRETTY_NAME="MyKOS SOS 13.0.7 (LFS 12.4)"', orf.read_text(encoding="utf-8"))
+        upd_src = (REPO_ROOT / "sos-apps" / "sos-update.py").read_text(encoding="utf-8")
+        self.assertIn("write_version_metadata(prev_ver)", upd_src)
+
+        # 4) deploy-lfs.sh despliega las 9 sos-apps y CI toma la versión desde version.json
+        deploy_src = (REPO_ROOT / "sos-settings" / "deploy-lfs.sh").read_text(encoding="utf-8")
+        for app_py in ("store.py", "editor.py", "centinela-hud.py", "sos-update.py",
+                       "sos-monitor.py", "sos-viewer.py", "sos-screenshot.py", "sos-archive.py", "sos-deb.py"):
+            self.assertIn(app_py, deploy_src, f"Falta {app_py} en deploy-lfs.sh")
+        ci_src = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("version.json", ci_src)
+        self.assertNotIn("13.0.4-ci", ci_src)
+
+    def test_23_cwe59_cwe377_faillock_and_idle_lock_watchdog(self):
+        # 1) CWE-59 en sos-dm.sh: /run/user/$UID, --remove-destination, chown -h y cero touch/chown root en /tmp
+        dm_src = (REPO_ROOT / "sos-settings" / "sos-dm.sh").read_text(encoding="utf-8")
+        self.assertIn('RUNTIME_DIR="/run/user/${USER_UID}"', dm_src)
+        self.assertIn("--remove-destination", dm_src)
+        self.assertIn("chown -h", dm_src)
+        self.assertNotIn('mkdir -p "/tmp/runtime-${USER_UID}"', dm_src)
+
+        # 2) CWE-377 en sos-update.py: _atomic_install_entry con mkstemp, bloqueo de padre symlink y preservación de backups
+        upd = self.sos_update
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            src_f = troot / "src.txt"
+            src_f.write_text("hola-sos-13.1.0\n", encoding="utf-8")
+            os.chmod(src_f, 0o750)
+            dst_f = troot / "rootfs" / "opt" / "sos" / "app.py"
+            upd._atomic_install_entry(src_f, dst_f, uid=os.getuid(), gid=os.getgid(), mode=0o750, target_root=troot)
+            self.assertEqual(dst_f.read_text(encoding="utf-8"), "hola-sos-13.1.0\n")
+            self.assertEqual(os.stat(dst_f).st_mode & 0o777, 0o750)
+
+            # Directorio padre symlink malicioso -> debe bloquearse
+            evil_target = troot / "outside"
+            evil_target.mkdir()
+            (troot / "rootfs" / "evil_link").symlink_to(evil_target)
+            with self.assertRaises(RuntimeError):
+                upd._atomic_install_entry(
+                    src_f,
+                    troot / "rootfs" / "evil_link" / "pwn.txt",
+                    target_root=troot,
+                )
+
+            # list_backups ignora los marcados rolled_back_at pero conserva los directorios en disco
+            old_bkp_root = upd.BACKUP_ROOT
+            try:
+                upd.BACKUP_ROOT = troot / "backups"
+                b1 = upd.BACKUP_ROOT / "20270102-100000-from-v13.0.8-to-v13.1.0"
+                b1.mkdir(parents=True)
+                (b1 / "manifest.json").write_text('{"previous_version": "13.0.8"}\n', encoding="utf-8")
+                self.assertEqual(len(upd.list_backups()), 1)
+                (b1 / "manifest.json").write_text('{"previous_version": "13.0.8", "rolled_back_at": "2027-01-02T15:00:00"}\n', encoding="utf-8")
+                self.assertEqual(len(upd.list_backups()), 0)
+                self.assertEqual(len(upd.list_backups(include_rolled_back=True)), 1)
+            finally:
+                upd.BACKUP_ROOT = old_bkp_root
+
+        # 3) Faillock persistente con backoff en sos-power-helper.py
+        h = self.sos_power_helper
+        with tempfile.TemporaryDirectory() as td:
+            fl = Path(td) / "faillock.json"
+            self.assertEqual(h.faillock_check("ruben", faillock_file=fl, now=1000.0), 0)
+            self.assertEqual(h.faillock_record("ruben", False, faillock_file=fl, now=1000.0), 0)
+            self.assertEqual(h.faillock_record("ruben", False, faillock_file=fl, now=1001.0), 0)
+            delay3 = h.faillock_record("ruben", False, faillock_file=fl, now=1002.0)
+            self.assertEqual(delay3, 15)
+            self.assertGreater(h.faillock_check("ruben", faillock_file=fl, now=1005.0), 0)
+            # Un login válido limpia el contador
+            self.assertEqual(h.faillock_record("ruben", True, faillock_file=fl, now=1020.0), 0)
+            self.assertEqual(h.faillock_check("ruben", faillock_file=fl, now=1020.0), 0)
+
+        # 4) Watchdog anti-pkill en sos-idle-lock.py
+        idle_mod = load_module("sos_idle_wd_mod", REPO_ROOT / "sos-settings" / "sos-idle-lock.py")
+        self.assertEqual(idle_mod.evaluate_lock_watchdog(True, None), (True, False))
+        self.assertEqual(idle_mod.evaluate_lock_watchdog(True, 0), (False, False))
+        self.assertEqual(idle_mod.evaluate_lock_watchdog(True, -15), (True, True))
+        self.assertEqual(idle_mod.evaluate_lock_watchdog(True, 1), (True, True))
+
+    def test_24_golden_image_usb_noexec_sudoers_scope_and_centinela_realpath(self):
+        # 1) Higiene de imagen dorada y Xwrapper auto en build-iso.sh
+        iso_src = (REPO_ROOT / "sos-iso" / "build-iso.sh").read_text(encoding="utf-8")
+        self.assertIn("passwd -l root", iso_src)
+        self.assertIn("ssh_host_*", iso_src)
+        self.assertIn("needs_root_rights = auto", iso_src)
+        self.assertIn("--api-key-file", iso_src)
+
+        # 2) Frontera exacta de disco en sos-installer.py (_device_belongs_to_disk) + noexec en USB
+        inst = self.sos_installer
+        self.assertTrue(inst._device_belongs_to_disk("/dev/sda1", "/dev/sda"))
+        self.assertFalse(inst._device_belongs_to_disk("/dev/sdaa1", "/dev/sda"))
+        self.assertTrue(inst._device_belongs_to_disk("/dev/nvme0n1p2", "/dev/nvme0n1"))
+        self.assertFalse(inst._device_belongs_to_disk("/dev/nvme0n2p1", "/dev/nvme0n1"))
+
+        helper_src = (REPO_ROOT / "sos-settings" / "sos-power-helper.py").read_text(encoding="utf-8")
+        self.assertIn("nosuid,nodev,noexec,noatime", helper_src)
+
+        # 3) Subcomandos acotados en sudoers.d/sos-wheel en las 5 vías
+        for rel in (
+            "sos-iso/build-iso.sh",
+            "sos-iso/sos-installer.py",
+            "sos-settings/install.sh",
+            "sos-settings/deploy-lfs.sh",
+            "tools/build-release.sh",
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("Cmnd_Alias SOS_POWER_CMDS", src, f"Falta Cmnd_Alias acotado en {rel}")
+
+        # 4) realpath estricto dentro de CORTEX_DIR en centinela/sos
+        cent = self.centinela
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "cortex"
+            cdir.mkdir()
+            ok_note = cdir / "red.md"
+            ok_note.write_text("# Red LFS\nHola\n", encoding="utf-8")
+            secret = Path(td) / "shadow.md"
+            secret.write_text("secreto\n", encoding="utf-8")
+            (cdir / "escape.md").symlink_to(secret)
+            self.assertIn("Hola", cent.read_note_body("red.md", cortex_dir=str(cdir)))
+            with self.assertRaises(ValueError):
+                cent.read_note_body("../shadow.md", cortex_dir=str(cdir))
+            with self.assertRaises(ValueError):
+                cent.read_note_body("escape.md", cortex_dir=str(cdir))
+
+    def test_25_multimonitor_off_rotation_calendar_audio_acpid_flock_and_mime_merge(self):
+        import json
+        import re as _re
+        settings_src = (REPO_ROOT / "sos-settings" / "sos-settings.py").read_text(encoding="utf-8")
+        tree = ast.parse(settings_src)
+        build_mm = None
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "DisplayPanel":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "build_multimonitor_command":
+                        item.decorator_list = []
+                        mod = ast.Module(body=[item], type_ignores=[])
+                        ns = {"re": _re}
+                        exec(compile(mod, "sos-settings.py", "exec"), ns)
+                        build_mm = ns["build_multimonitor_command"]
+        self.assertIsNotNone(build_mm)
+
+        # 3 monitores donde DP-1 estaba apagado a propósito y HDMI-1 estaba rotado 'left':
+        outputs = {"eDP-1": ["1920x1080"], "HDMI-1": ["1920x1080"], "DP-1": ["1920x1080"]}
+        active_modes = {"eDP-1": "1920x1080", "HDMI-1": "1920x1080"}  # DP-1 apagado
+        active_rots = {"eDP-1": "normal", "HDMI-1": "left"}
+        cmd = build_mm(
+            outputs, "eDP-1", "1920x1080", "normal", True, True, "extend_left",
+            active_modes, rate="60.00", active_rates={}, active_rotations=active_rots,
+        )
+        # DP-1 debe seguir --off y HDMI-1 debe conservar --rotate left
+        dp_idx = cmd.index("DP-1")
+        self.assertEqual(cmd[dp_idx + 1], "--off")
+        hdmi_idx = cmd.index("HDMI-1")
+        hdmi_slice = cmd[hdmi_idx:dp_idx]
+        self.assertIn("--rotate", hdmi_slice)
+        self.assertIn("left", hdmi_slice)
+
+        # Persistencia de audio desde sos-calendar-panel.py con resolución estable de sink_label en wpctl
+        cal_src = (REPO_ROOT / "sos-settings" / "sos-calendar-panel.py").read_text(encoding="utf-8")
+        cal_tree = ast.parse(cal_src)
+        save_fn = None
+        for node in cal_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "save_audio_output_autostart":
+                mod = ast.Module(body=[node], type_ignores=[])
+                ns = {"Path": Path, "json": json, "os": os}
+                exec(compile(mod, "sos-calendar-panel.py", "exec"), ns)
+                save_fn = ns["save_audio_output_autostart"]
+        self.assertIsNotNone(save_fn)
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "cfg"
+            adir = Path(td) / "autostart"
+            save_fn("wpctl", "52", sink_label="HDMI Monitor Audio", cfg_dir=cdir, autostart_dir=adir)
+            st = json.loads((cdir / "audio-default.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["sink_label"], "HDMI Monitor Audio")
+            sh_txt = (cdir / "audio-default.sh").read_text(encoding="utf-8")
+            self.assertIn("HDMI Monitor Audio", sh_txt)
+            self.assertTrue((adir / "sos-audio-default.desktop").is_file())
+
+        # Cerrojo flock exclusivo en sos-acpid.py
+        acpid = load_module("sos_acpid_flock_mod", REPO_ROOT / "sos-settings" / "sos-acpid.py")
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "sos-acpid.lock"
+            fd1 = acpid.acquire_singleton_lock(lf)
+            self.assertIsNotNone(fd1)
+            try:
+                fd2 = acpid.acquire_singleton_lock(lf)
+                self.assertIsNone(fd2)
+            finally:
+                os.close(fd1)
+
+        # Fusión MIME en usuarios existentes presente en build-release.sh
+        rel_src = (REPO_ROOT / "tools" / "build-release.sh").read_text(encoding="utf-8")
+        self.assertIn("/home/*/.config/mimeapps.list", rel_src)
+        self.assertIn("application/vnd.appimage=sos-appimage.desktop", rel_src)
+
+    def test_26_capa1_backup_appimage_logs_and_monitor_disks(self):
+        import json
+        import struct as _struct
+
+        # 1) sos-backup: bloquea destino dentro del origen, crea snapshot y restaura limpiamente
+        bkp = load_module("sos_backup_mod", REPO_ROOT / "sos-apps" / "sos-backup.py")
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            src = troot / "home_user"
+            (src / "Documentos").mkdir(parents=True)
+            (src / ".cache").mkdir(parents=True)
+            (src / "Documentos" / "notas.txt").write_text("soberania-total\n", encoding="utf-8")
+            (src / ".cache" / "basura.tmp").write_text("ignorar\n", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                bkp.validate_backup_paths(src, src / "subcarpeta")
+
+            usb = troot / "usb_drive"
+            usb.mkdir()
+            mf = bkp.create_snapshot(src, usb)
+            self.assertEqual(mf["files_count"], 1)
+            snaps = bkp.list_snapshots(usb)
+            self.assertEqual(len(snaps), 1)
+
+            rest = troot / "restaurado"
+            n_rest = bkp.restore_snapshot(Path(snaps[0]["path"]), rest)
+            self.assertEqual(n_rest, 1)
+            self.assertEqual((rest / "Documentos" / "notas.txt").read_text(encoding="utf-8"), "soberania-total\n")
+            self.assertFalse((rest / ".cache" / "basura.tmp").exists())
+
+        # 2) sos-appimage: valida ELF x86-64 + AI\x02, bloquea setuid, integra y desinstala
+        aim = load_module("sos_appimage_mod", REPO_ROOT / "sos-apps" / "sos-appimage.py")
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            fake_ai = troot / "Blender-4.3-x86_64.AppImage"
+            hdr = bytearray(64)
+            hdr[0:4] = b"\x7fELF"
+            hdr[4] = 2  # ELFCLASS64
+            hdr[8:11] = b"AI\x02"
+            hdr[18:20] = _struct.pack("<H", 0x3E)  # EM_X86_64
+            fake_ai.write_bytes(bytes(hdr) + b"payload")
+
+            info = aim.inspect_appimage(fake_ai)
+            self.assertEqual(info["slug"], "blender")
+            self.assertEqual(info["appimage_type"], 2)
+
+            rec = aim.integrate_appimage(
+                fake_ai,
+                apps_dir=troot / "Applications",
+                desktop_dir=troot / "applications",
+                db_dir=troot / "db",
+            )
+            self.assertTrue(Path(rec["installed_path"]).is_file())
+            self.assertTrue(Path(rec["desktop_file"]).is_file())
+            self.assertEqual(len(aim.list_integrated_appimages(db_dir=troot / "db")), 1)
+            self.assertTrue(aim.remove_integrated_appimage("blender", db_dir=troot / "db"))
+            self.assertEqual(len(aim.list_integrated_appimages(db_dir=troot / "db")), 0)
+
+        # 3) sos-logs + sos-monitor discos + version 13.1.0
+        logs_mod = load_module("sos_logs_mod", REPO_ROOT / "sos-apps" / "sos-logs.py")
+        sample_log = "INFO arranque ok\n[ERROR] Fallo en xrandr HDMI-1\nDEBUG tick\nWARN bateria baja\n"
+        only_err = logs_mod.filter_log_lines(sample_log, errors_only=True)
+        self.assertIn("[ERROR] Fallo en xrandr HDMI-1", only_err)
+        self.assertIn("WARN bateria baja", only_err)
+        self.assertNotIn("DEBUG tick", only_err)
+
+        mon_mod = load_module("sos_monitor_disks_mod", REPO_ROOT / "sos-apps" / "sos-monitor.py")
+        fs_rows = mon_mod.read_mounted_filesystems()
+        self.assertTrue(any(r["mountpoint"] == "/" for r in fs_rows))
+
+        ver_data = json.loads((REPO_ROOT / "version.json").read_text(encoding="utf-8"))
+        self.assertEqual(ver_data["version"], "13.1.0")
+
 
 if __name__ == "__main__":
     unittest.main()

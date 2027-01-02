@@ -30,8 +30,20 @@ if [ -f /etc/sudoers ]; then
 fi
 mkdir -p /etc/sudoers.d
 cat > /etc/sudoers.d/sos-wheel << 'EOF'
+Cmnd_Alias SOS_POWER_CMDS = \
+    /usr/local/bin/sos-power-helper poweroff, \
+    /usr/local/bin/sos-power-helper reboot, \
+    /usr/local/bin/sos-power-helper suspend, \
+    /usr/local/bin/sos-power-helper brightness-set [0-9]*, \
+    /usr/local/bin/sos-power-helper wifi-recover, \
+    /usr/local/bin/sos-power-helper usb-wifi-eject, \
+    /usr/local/bin/sos-power-helper usb-mount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-umount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-scan, \
+    /usr/local/bin/sos-power-helper verify-user [a-zA-Z0-9_-]*, \
+    /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
 %wheel ALL=(ALL:ALL) ALL
-%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+%wheel ALL=(root) NOPASSWD: SOS_POWER_CMDS
 EOF
 chmod 440 /etc/sudoers.d/sos-wheel
 

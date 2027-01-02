@@ -1072,9 +1072,19 @@ class StoreApp(Gtk.Window):
             return
 
         if lower.endswith(".appimage"):
+            for helper in ("/usr/local/bin/sos-appimage", str(Path(__file__).resolve().parent / "sos-appimage.py")):
+                if Path(helper).exists():
+                    subprocess.Popen(
+                        [sys.executable, helper, str(p)] if helper.endswith(".py") else [helper, str(p)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    self.status_lbl.set_text(f"Abriendo integrador AppImage para {p.name}...")
+                    return
             try:
-                mode = p.stat().st_mode
-                p.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                mode = p.stat().st_mode & 0o0777
+                p.chmod(mode | stat.S_IXUSR)
                 subprocess.Popen([str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 self.status_lbl.set_text(f"Ejecutando {p.name}...")
             except Exception as exc:
@@ -1082,7 +1092,19 @@ class StoreApp(Gtk.Window):
                 self.btn_toggle_log.set_active(True)
             return
 
-        # Extraer .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar / .zip
+        # Delegar extracción segura anti-traversal/symlink a sos-archive si está instalado
+        for arch_helper in ("/usr/local/bin/sos-archive", str(Path(__file__).resolve().parent / "sos-archive.py")):
+            if Path(arch_helper).exists():
+                subprocess.Popen(
+                    [sys.executable, arch_helper, str(p)] if arch_helper.endswith(".py") else [arch_helper, str(p)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                self.status_lbl.set_text(f"Abriendo {p.name} en Gestor de Comprimidos SOS...")
+                return
+
+        # Fallback local con validación estricta anti-zip-slip / anti-symlink-escape
         stem = p.name
         for ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tar", ".zip"):
             if lower.endswith(ext):
@@ -1096,12 +1118,32 @@ class StoreApp(Gtk.Window):
             ok = False
             try:
                 dest.mkdir(parents=True, exist_ok=True)
+                dest_real = os.path.realpath(dest)
                 if lower.endswith(".zip"):
                     with zipfile.ZipFile(p, "r") as zf:
+                        for zi in zf.infolist():
+                            if zi.filename.startswith("/") or ".." in Path(zi.filename).parts:
+                                raise RuntimeError(f"Ruta insegura bloqueada en ZIP: {zi.filename}")
+                            if ((zi.external_attr >> 16) & 0o170000) == 0o120000:
+                                raise RuntimeError(f"Symlink bloqueado en ZIP: {zi.filename}")
+                            tgt = os.path.realpath(os.path.join(dest_real, zi.filename))
+                            if not (tgt == dest_real or tgt.startswith(dest_real + os.sep)):
+                                raise RuntimeError(f"Escape fuera de destino bloqueado: {zi.filename}")
                         zf.extractall(dest)
                 else:
                     with tarfile.open(p, "r:*") as tf:
-                        tf.extractall(dest)
+                        members = tf.getmembers()
+                        for m in members:
+                            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                                raise RuntimeError(f"Ruta insegura bloqueada en TAR: {m.name}")
+                            if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+                                raise RuntimeError(f"Enlace o dispositivo especial bloqueado en TAR: {m.name}")
+                            m.mode &= 0o0777
+                            tgt = os.path.normpath(os.path.join(dest_real, m.name))
+                            if not (tgt == dest_real or tgt.startswith(dest_real + os.sep)):
+                                raise RuntimeError(f"Escape fuera de destino bloqueado: {m.name}")
+                        for m in members:
+                            tf.extract(m, dest, set_attrs=True)
                 ok = True
                 self.append_log(f"[OK] Extraído en: {dest}\n")
             except Exception as exc:

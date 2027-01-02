@@ -1,10 +1,73 @@
 #!/usr/bin/env python3
+import os
 import subprocess
 import threading
+import urllib.request
+from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib, Pango
+
+
+def probe_llm_engine_status(
+    models_dir: Path = Path("/opt/sos/models"),
+    key_file: Path = Path("/run/sos-llm.key"),
+) -> dict:
+    """Inspecciona estado real del motor local llama-server (:8080), modelo GGUF instalado y RAM RSS."""
+    model_name = "No instalado"
+    model_mb = 0.0
+    if models_dir.is_dir():
+        ggufs = sorted(models_dir.glob("*.gguf"))
+        if ggufs:
+            model_name = ggufs[0].name
+            try:
+                model_mb = ggufs[0].stat().st_size / (1024 * 1024)
+            except OSError:
+                pass
+
+    rss_mb = 0.0
+    pid_found = None
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for pdir in proc_root.iterdir():
+            if not pdir.name.isdigit():
+                continue
+            try:
+                comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                if comm == "llama-server":
+                    pid_found = int(pdir.name)
+                    for ln in (pdir / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+                        if ln.startswith("VmRSS:"):
+                            rss_mb = int(ln.split()[1]) / 1024.0
+                            break
+                    break
+            except OSError:
+                continue
+
+    online = False
+    hdrs = {}
+    if key_file.is_file():
+        try:
+            tok = key_file.read_text(encoding="utf-8").strip()
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+        except OSError:
+            pass
+    try:
+        req = urllib.request.Request("http://127.0.0.1:8080/health", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=1.2) as resp:
+            online = resp.status == 200
+    except Exception:
+        online = False
+
+    return {
+        "online": online,
+        "pid": pid_found,
+        "rss_mb": rss_mb,
+        "model_name": model_name,
+        "model_mb": model_mb,
+    }
 
 CSS = b"""
 window {
@@ -106,12 +169,29 @@ class CentinelaHUD(Gtk.Window):
         self.btn_diag = Gtk.Button(label="Diagnóstico rápido")
         self.btn_diag.connect("clicked", self.on_diagnose)
         header.pack_end(self.btn_diag, False, False, 0)
+
+        self.btn_logs = Gtk.Button(label="Ver Logs")
+        self.btn_logs.connect("clicked", self.on_open_logs)
+        header.pack_end(self.btn_logs, False, False, 0)
         root.pack_start(header, False, False, 0)
 
         # Cuerpo
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         body.set_border_width(12)
         root.pack_start(body, True, True, 0)
+
+        # Tarjeta de estado en vivo del motor IA local (Capa 0)
+        engine_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.engine_lbl = Gtk.Label(label="Comprobando motor IA local (sos-llm)...")
+        self.engine_lbl.set_xalign(0)
+        self.engine_lbl.get_style_context().add_class("sos-status")
+        engine_bar.pack_start(self.engine_lbl, True, True, 0)
+
+        btn_refresh_eng = Gtk.Button(label="Estado IA")
+        btn_refresh_eng.connect("clicked", lambda *_: self.refresh_engine_async())
+        engine_bar.pack_end(btn_refresh_eng, False, False, 0)
+        body.pack_start(engine_bar, False, False, 0)
+        self.refresh_engine_async()
 
         # Barra de consulta
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -265,6 +345,23 @@ class CentinelaHUD(Gtk.Window):
 
         self.set_busy(True, "Recogiendo telemetría...")
         threading.Thread(target=collect_and_run, daemon=True).start()
+
+    def refresh_engine_async(self):
+        def worker():
+            st = probe_llm_engine_status()
+            state_str = "● ONLINE (:8080)" if st["online"] else "○ DETENIDO"
+            ram_str = f" · RAM {st['rss_mb']:.0f} MiB" if st["rss_mb"] > 0 else ""
+            mod_str = f" · Modelo: {st['model_name']}"
+            if st["model_mb"] > 0:
+                mod_str += f" ({st['model_mb']:.0f} MiB)"
+            GLib.idle_add(self.engine_lbl.set_text, f"Motor sos-llm: {state_str}{ram_str}{mod_str}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_open_logs(self, *_args):
+        for cand in ("/usr/local/bin/sos-logs", str(Path(__file__).resolve().parent / "sos-logs.py")):
+            if Path(cand).exists():
+                subprocess.Popen([cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return
 
     def on_copy(self, *_args):
         start, end = self.buffer.get_bounds()

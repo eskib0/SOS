@@ -9,8 +9,10 @@ animación de entrada suave y autenticación nativa contra /etc/shadow + libcryp
 import argparse
 import ctypes
 import ctypes.util
+import fcntl
 import getpass
 import hmac
+import json
 import locale
 import os
 import pwd
@@ -18,6 +20,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,9 +34,92 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 EXIT_OK = 0
+EXIT_LOCKED_ABORT = 1
 EXIT_POWEROFF = 10
 EXIT_REBOOT = 11
 EXIT_SUSPEND = 12
+
+FAILLOCK_FILE = Path("/var/lib/sos/faillock.json")
+FAILLOCK_WINDOW_SEC = 900
+
+
+def _faillock_delay(fails: int) -> int:
+    if fails >= 8:
+        return 300
+    if fails >= 5:
+        return 60
+    if fails >= 3:
+        return 15
+    return 0
+
+
+def _faillock_check_root(username: str, faillock_file: Path = FAILLOCK_FILE) -> int:
+    if os.geteuid() != 0 or not faillock_file.is_file():
+        return 0
+    try:
+        data = json.loads(faillock_file.read_text(encoding="utf-8"))
+        entry = data.get(username) if isinstance(data, dict) else None
+        if isinstance(entry, dict):
+            rem = float(entry.get("locked_until", 0.0)) - time.time()
+            if rem > 0:
+                return max(1, int(rem) + 1)
+    except Exception:
+        pass
+    return 0
+
+
+def _faillock_record_root(username: str, success: bool, faillock_file: Path = FAILLOCK_FILE) -> int:
+    if os.geteuid() != 0:
+        return 0
+    now_ts = time.time()
+    try:
+        faillock_file.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(faillock_file.parent, 0o700)
+        lock_fd = os.open(str(faillock_file.parent / ".faillock.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            data = {}
+            if faillock_file.is_file():
+                try:
+                    loaded = json.loads(faillock_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            delay = 0
+            if success:
+                data.pop(username, None)
+            else:
+                prev = data.get(username) if isinstance(data.get(username), dict) else {}
+                fails = int(prev.get("fails", 0))
+                if now_ts - float(prev.get("last_fail", 0.0)) > FAILLOCK_WINDOW_SEC:
+                    fails = 0
+                fails += 1
+                delay = _faillock_delay(fails)
+                data[username] = {
+                    "fails": fails,
+                    "last_fail": now_ts,
+                    "locked_until": (now_ts + delay) if delay > 0 else 0.0,
+                }
+            fd, tmp_name = tempfile.mkstemp(prefix=".faillock-", dir=str(faillock_file.parent))
+            try:
+                os.write(fd, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_name, faillock_file)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            return delay
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+    except OSError:
+        return 0
 
 WALLPAPER_CANDIDATES = [
     "/usr/share/backgrounds/sos/sos-wallpaper.jpg",
@@ -118,6 +204,10 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
     except KeyError:
         return False, "Credenciales inválidas."
 
+    rem_lock = _faillock_check_root(username)
+    if rem_lock > 0:
+        return False, f"Demasiados intentos fallidos. Bloqueo temporal ({rem_lock} s)."
+
     shadow_path = Path("/etc/shadow")
     if not shadow_path.exists():
         return False, "No se encontró /etc/shadow."
@@ -136,11 +226,15 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
                 input=password + "\n",
                 text=True,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 timeout=5,
             )
             if proc.returncode == 0:
                 return True, "Acceso concedido."
+            if proc.returncode == 3:
+                err_txt = (proc.stderr or "").strip()
+                wait_s = err_txt.split("LOCKED:", 1)[1].strip() if "LOCKED:" in err_txt else "15"
+                return False, f"Demasiados intentos fallidos. Bloqueo temporal ({wait_s} s)."
             return False, "Contraseña incorrecta. Inténtalo de nuevo."
         except Exception:
             return False, "Permisos insuficientes para validar credenciales."
@@ -154,10 +248,14 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
     # En sistema instalado en disco NUNCA permitir login/desbloqueo con hash vacío en /etc/shadow
     if shadow_hash == "":
         if username == "sos" and _is_live_session():
+            _faillock_record_root(username, True)
             return True, "Acceso Live permitido."
         return False, "Cuenta sin contraseña configurada (acceso denegado por seguridad)."
 
     if not password:
+        delay = _faillock_record_root(username, False)
+        if delay > 0:
+            return False, f"Introduce tu contraseña (bloqueo {delay} s)."
         return False, "Introduce tu contraseña."
 
     if _LIBCRYPT is None:
@@ -168,7 +266,11 @@ def verify_password(username: str, password: str, preview: bool = False) -> tupl
         return False, "Error al verificar la contraseña."
 
     if hmac.compare_digest(computed.decode("utf-8", errors="replace"), shadow_hash):
+        _faillock_record_root(username, True)
         return True, "Acceso concedido."
+    delay = _faillock_record_root(username, False)
+    if delay > 0:
+        return False, f"Contraseña incorrecta. Bloqueo temporal ({delay} s)."
     return False, "Contraseña incorrecta. Inténtalo de nuevo."
 
 
@@ -189,7 +291,7 @@ class SosLoginWindow(Gtk.Window):
         self._failed_attempts = 0
         self._cooldown_until = 0.0
         self._unlocked = not lock_mode
-        self.exit_code = EXIT_OK
+        self.exit_code = EXIT_LOCKED_ABORT if lock_mode else EXIT_OK
         self._bg_pixbuf = None
         self._bg_scaled = None
         self._bg_scaled_size = (0, 0)

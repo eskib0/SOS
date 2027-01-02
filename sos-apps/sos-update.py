@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -201,10 +202,126 @@ def check_remote_release() -> dict:
     }
 
 
-def list_backups() -> list[Path]:
+def list_backups(include_rolled_back: bool = False) -> list[Path]:
     if not BACKUP_ROOT.is_dir():
         return []
-    return sorted([p for p in BACKUP_ROOT.iterdir() if p.is_dir() and (p / "manifest.json").is_file()], reverse=True)
+    out = []
+    for p in sorted(BACKUP_ROOT.iterdir(), reverse=True):
+        mf = p / "manifest.json"
+        if not (p.is_dir() and mf.is_file()):
+            continue
+        if not include_rolled_back:
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("rolled_back_at"):
+                    continue
+            except Exception:
+                continue
+        out.append(p)
+    return out
+
+
+_ALLOWED_SYSTEM_SYMLINK_DIRS = {"/bin", "/sbin", "/lib", "/lib64", "/var/run", "/var/lock"}
+
+
+def _assert_safe_destination_parents(dst_path: Path, target_root: Path = Path("/")) -> None:
+    """Rechaza cualquier directorio padre que sea symlink no perteneciente a los enlaces raíz de LFS (root:root)."""
+    rel_parts = dst_path.relative_to(target_root).parts[:-1]
+    cur = target_root
+    for part in rel_parts:
+        cur = cur / part
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                if target_root != Path("/") or str(cur) not in _ALLOWED_SYSTEM_SYMLINK_DIRS or st.st_uid != 0:
+                    raise RuntimeError(f"Directorio destino inseguro (symlink bloqueado): {cur}")
+
+
+def _atomic_install_entry(
+    src_path: Path,
+    dst_path: Path,
+    uid: int = 0,
+    gid: int = 0,
+    mode: int | None = None,
+    target_root: Path = Path("/"),
+) -> None:
+    """Instala archivo o symlink de forma atómica con mkstemp/mkdtemp aleatorio (sin CWE-377 ni seguimiento de symlinks)."""
+    _assert_safe_destination_parents(dst_path, target_root=target_root)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(dst_path.parent):
+        _assert_safe_destination_parents(dst_path, target_root=target_root)
+
+    if src_path.is_symlink():
+        target_link = os.readlink(src_path)
+        td = tempfile.mkdtemp(prefix=".sos-lnk-", dir=str(dst_path.parent))
+        try:
+            tmp_link = Path(td) / "lnk"
+            os.symlink(target_link, tmp_link)
+            try:
+                os.lchown(tmp_link, uid, gid)
+            except PermissionError:
+                pass
+            os.replace(tmp_link, dst_path)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+        return
+
+    st_src = os.lstat(src_path)
+    eff_mode = (stat.S_IMODE(st_src.st_mode) if mode is None else int(mode)) & 0o0777
+    fd, tmp_name = tempfile.mkstemp(prefix=".sos-tmp-", dir=str(dst_path.parent))
+    try:
+        with src_path.open("rb") as f_in:
+            while True:
+                chunk = f_in.read(131072)
+                if not chunk:
+                    break
+                os.write(fd, chunk)
+        os.fchmod(fd, eff_mode)
+        try:
+            os.fchown(fd, uid, gid)
+        except PermissionError:
+            pass
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, dst_path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_version_metadata(
+    ver: str,
+    version_file: Path = VERSION_FILE,
+    os_release_file: Path = OS_RELEASE_FILE,
+) -> None:
+    """Sincroniza /etc/sos-version.json y /etc/os-release tras upgrade o rollback."""
+    ver_data = {
+        "name": "MyKOS SOS",
+        "version": ver,
+        "base": "LFS 12.4 (SysVinit)",
+        "codename": "soberano",
+        "repo": REPO,
+        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    version_file.write_text(json.dumps(ver_data, indent=2) + "\n", encoding="utf-8")
+    os_release_file.write_text(
+        'NAME="MyKOS SOS"\n'
+        f'VERSION="{ver} (LFS 12.4)"\n'
+        "ID=sos\n"
+        f'VERSION_ID="{ver}"\n'
+        f'PRETTY_NAME="MyKOS SOS {ver} (LFS 12.4)"\n'
+        'VERSION_CODENAME="soberano"\n',
+        encoding="utf-8",
+    )
 
 
 def _validate_tar_member(member: tarfile.TarInfo, dst_real: str, rootfs_prefix: str = "rootfs"):
@@ -375,19 +492,30 @@ def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_p
             progress(0.76, "Guardando backup...")
             replaced_files = []
             created_files = []
+            file_meta = {}
 
             for src_path in sorted(root_payload.rglob("*")):
                 rel = src_path.relative_to(root_payload)
                 dst_path = Path("/") / rel
                 if src_path.is_dir() and not src_path.is_symlink():
                     continue
-                if dst_path.exists() or dst_path.is_symlink():
+                _assert_safe_destination_parents(dst_path, target_root=Path("/"))
+                if os.path.lexists(dst_path):
+                    st_dst = os.lstat(dst_path)
                     bkp_target = bkp_files_dir / rel
                     bkp_target.parent.mkdir(parents=True, exist_ok=True)
-                    if dst_path.is_symlink():
+                    if stat.S_ISLNK(st_dst.st_mode):
                         os.symlink(os.readlink(dst_path), bkp_target)
-                    elif dst_path.is_file():
-                        shutil.copy2(dst_path, bkp_target)
+                    elif stat.S_ISREG(st_dst.st_mode):
+                        with dst_path.open("rb") as f_in, bkp_target.open("wb") as f_out:
+                            shutil.copyfileobj(f_in, f_out)
+                        os.chmod(bkp_target, stat.S_IMODE(st_dst.st_mode) & 0o0777)
+                    file_meta[str(dst_path)] = {
+                        "uid": int(st_dst.st_uid),
+                        "gid": int(st_dst.st_gid),
+                        "mode": int(stat.S_IMODE(st_dst.st_mode) & 0o0777),
+                        "is_symlink": bool(stat.S_ISLNK(st_dst.st_mode)),
+                    }
                     replaced_files.append(str(dst_path))
                 else:
                     created_files.append(str(dst_path))
@@ -398,33 +526,22 @@ def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_p
                 "installed_version": remote_v,
                 "replaced_files": replaced_files,
                 "created_files": created_files,
+                "file_meta": file_meta,
             }
             (bkp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             log(f"==> Respaldo creado en {bkp_dir} ({len(replaced_files)} archivos respaldados)")
 
-            # Aplicar archivos al sistema
+            # Aplicar archivos al sistema de forma atómica con mkstemp/mkdtemp (CWE-377 mitigado)
             status(f"Aplicando actualización MyKOS SOS v{remote_v}...")
             progress(0.86, f"Instalando v{remote_v}...")
             for src_path in sorted(root_payload.rglob("*")):
                 rel = src_path.relative_to(root_payload)
                 dst_path = Path("/") / rel
                 if src_path.is_dir() and not src_path.is_symlink():
+                    _assert_safe_destination_parents(dst_path / ".dircheck", target_root=Path("/"))
                     dst_path.mkdir(parents=True, exist_ok=True)
                     continue
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
-                if src_path.is_symlink():
-                    target_link = os.readlink(src_path)
-                    tmp_link = dst_path.parent / f".sos-upd-{dst_path.name}"
-                    try:
-                        tmp_link.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    os.symlink(target_link, tmp_link)
-                    os.replace(tmp_link, dst_path)
-                else:
-                    tmp_dst = dst_path.parent / f".sos-upd-{dst_path.name}"
-                    shutil.copy2(src_path, tmp_dst)
-                    os.replace(tmp_dst, dst_path)
+                _atomic_install_entry(src_path, dst_path, uid=0, gid=0, mode=None, target_root=Path("/"))
 
             # Hook opcional post-update dentro del paquete
             post_hook = stage_dir / "post-install.sh"
@@ -433,24 +550,7 @@ def perform_upgrade(force: bool = False, emit_status=None, emit_log=None, emit_p
                 subprocess.run(["/bin/sh", str(post_hook)], check=False, timeout=120)
 
             # Actualizar /etc/sos-version.json y /etc/os-release
-            new_ver_data = {
-                "name": "MyKOS SOS",
-                "version": remote_v,
-                "base": "LFS 12.4 (SysVinit)",
-                "codename": "soberano",
-                "repo": REPO,
-                "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            }
-            VERSION_FILE.write_text(json.dumps(new_ver_data, indent=2) + "\n", encoding="utf-8")
-            OS_RELEASE_FILE.write_text(
-                'NAME="MyKOS SOS"\n'
-                f'VERSION="{remote_v} (LFS 12.4)"\n'
-                "ID=sos\n"
-                f'VERSION_ID="{remote_v}"\n'
-                f'PRETTY_NAME="MyKOS SOS {remote_v} (LFS 12.4)"\n'
-                'VERSION_CODENAME="soberano"\n',
-                encoding="utf-8",
-            )
+            write_version_metadata(remote_v)
 
             # Actualizar cachés de iconos y escritorio si están presentes
             if shutil.which("gtk-update-icon-cache"):
@@ -494,8 +594,10 @@ def perform_rollback(emit_status=None, emit_log=None) -> int:
 
     latest_bkp = backups[0]
     try:
-        manifest = json.loads((latest_bkp / "manifest.json").read_text(encoding="utf-8"))
+        manifest_file = latest_bkp / "manifest.json"
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         prev_ver = manifest.get("previous_version", "13.0.0")
+        file_meta = manifest.get("file_meta") or {}
         bkp_files = latest_bkp / "files"
 
         status(f"Restaurando sistema a v{prev_ver}...")
@@ -503,7 +605,8 @@ def perform_rollback(emit_status=None, emit_log=None) -> int:
 
         for created in manifest.get("created_files", []):
             p = Path(created)
-            if p.is_file() or p.is_symlink():
+            _assert_safe_destination_parents(p, target_root=Path("/"))
+            if os.path.lexists(p) and (p.is_file() or p.is_symlink()):
                 try:
                     p.unlink()
                 except OSError:
@@ -514,25 +617,18 @@ def perform_rollback(emit_status=None, emit_log=None) -> int:
             dst_path = Path("/") / rel
             if src_path.is_dir() and not src_path.is_symlink():
                 continue
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            if src_path.is_symlink():
-                tmp_l = dst_path.parent / f".sos-rb-{dst_path.name}"
-                tmp_l.unlink(missing_ok=True)
-                os.symlink(os.readlink(src_path), tmp_l)
-                os.replace(tmp_l, dst_path)
-            else:
-                tmp_f = dst_path.parent / f".sos-rb-{dst_path.name}"
-                shutil.copy2(src_path, tmp_f)
-                os.replace(tmp_f, dst_path)
+            meta = file_meta.get(str(dst_path), {})
+            uid = int(meta.get("uid", 0))
+            gid = int(meta.get("gid", 0))
+            mode = meta.get("mode")
+            _atomic_install_entry(src_path, dst_path, uid=uid, gid=gid, mode=mode, target_root=Path("/"))
 
-        VERSION_FILE.write_text(
-            json.dumps({"name": "MyKOS SOS", "version": prev_ver, "repo": REPO}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        shutil.rmtree(latest_bkp, ignore_errors=True)
+        write_version_metadata(prev_ver)
+        manifest["rolled_back_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        manifest_file.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         os.sync()
-        status(f"Sistema restaurado a v{prev_ver}.")
-        log(f"[OK] Rollback completado a v{prev_ver}.")
+        status(f"Sistema restaurado a v{prev_ver} (punto conservado en {latest_bkp.name}).")
+        log(f"[OK] Rollback completado a v{prev_ver} (respaldo conservado en {latest_bkp}).")
         return 0
     except Exception as exc:
         status("Error durante el rollback")

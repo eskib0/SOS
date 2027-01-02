@@ -2890,16 +2890,23 @@ class DisplayPanel(BasePanel):
         active_modes: dict,
         rate: str = "",
         active_rates: dict | None = None,
+        active_rotations: dict | None = None,
     ) -> list[str]:
-        """Construye una invocación atómica de `xrandr` para 1, 2 o 3+ monitores sin usar --scale < 1."""
+        """Construye una invocación atómica de `xrandr` para 1, 2 o 3+ monitores respetando monitores apagados y rotaciones."""
         active_rates = active_rates or {}
+        active_rotations = active_rotations or {}
         cmd = ["xrandr"]
         others = [name for name in outputs.keys() if name != selected]
 
         if not enabled and others:
             cmd += ["--output", selected, "--off"]
+            active_others = [n for n in others if n in active_modes]
+            fallback_target = others[0] if not active_others else ""
             prev = None
-            for idx, name in enumerate(others):
+            for name in others:
+                if name not in active_modes and name != fallback_target:
+                    cmd += ["--output", name, "--off"]
+                    continue
                 fb_mode = active_modes.get(name) or (outputs[name][0] if outputs.get(name) else "")
                 cmd += ["--output", name]
                 if fb_mode:
@@ -2908,10 +2915,10 @@ class DisplayPanel(BasePanel):
                         cmd += ["--rate", active_rates[name]]
                 else:
                     cmd += ["--auto"]
-                cmd += ["--scale", "1x1"]
-                if idx == 0:
+                cmd += ["--rotate", active_rotations.get(name, "normal"), "--scale", "1x1"]
+                if prev is None:
                     cmd += ["--primary"]
-                elif prev:
+                else:
                     cmd += ["--right-of", prev]
                 prev = name
             return cmd
@@ -2947,10 +2954,10 @@ class DisplayPanel(BasePanel):
                     cmd += ["--mode", other_mode]
                 else:
                     cmd += ["--auto"]
-                cmd += ["--same-as", selected, "--scale", "1x1"]
+                cmd += ["--rotate", active_rotations.get(other, "normal"), "--same-as", selected, "--scale", "1x1"]
             return cmd
 
-        # Disposición extendida para 2 o 3+ monitores: configura TODOS los monitores conectados
+        # Disposición extendida para 2 o 3+ monitores: respeta los monitores apagados (no enciende lo apagado)
         rel_flag = {
             "extend_right": "--right-of",
             "extend_left": "--left-of",
@@ -2958,9 +2965,13 @@ class DisplayPanel(BasePanel):
             "extend_below": "--below",
         }.get(layout, "--right-of")
 
-        # Encadenar los otros monitores primero entre sí y situar el seleccionado respecto al primero
+        active_others = [n for n in others if n in active_modes]
+        anchor_other = active_others[0] if active_others else others[0]
         prev_other = None
-        for idx, other in enumerate(others):
+        for other in others:
+            if other not in active_modes and other != anchor_other:
+                cmd += ["--output", other, "--off"]
+                continue
             other_mode = active_modes.get(other) or (outputs[other][0] if outputs.get(other) else "")
             cmd += ["--output", other]
             if other_mode:
@@ -2969,15 +2980,15 @@ class DisplayPanel(BasePanel):
                     cmd += ["--rate", active_rates[other]]
             else:
                 cmd += ["--auto"]
-            cmd += ["--scale", "1x1"]
-            if idx > 0 and prev_other:
+            cmd += ["--rotate", active_rotations.get(other, "normal"), "--scale", "1x1"]
+            if prev_other is not None:
                 cmd += ["--right-of", prev_other]
             prev_other = other
 
         cmd += ["--output", selected, "--mode", mode]
         if rate:
             cmd += ["--rate", rate]
-        cmd += ["--rotate", rot, "--scale", "1x1", rel_flag, others[0]]
+        cmd += ["--rotate", rot, "--scale", "1x1", rel_flag, anchor_other]
         if make_primary:
             cmd += ["--primary"]
         return cmd
@@ -3454,6 +3465,7 @@ class DisplayPanel(BasePanel):
             self.active_modes,
             rate=rate,
             active_rates=self.active_rates,
+            active_rotations=self.active_rotations,
         )
         ok, _, err = run_cmd(xrandr_cmd, timeout=8)
         if not ok:
@@ -3788,8 +3800,8 @@ class SoundPanel(BasePanel):
         finally:
             self._updating = False
 
-    def _save_audio_autostart(self, card_name: str = "", profile_id: str = "", sink_id: str = ""):
-        """Persiste perfil de tarjeta y salida de audio en autostart para sobrevivir entre reinicios."""
+    def _save_audio_autostart(self, card_name: str = "", profile_id: str = "", sink_id: str = "", sink_label: str = ""):
+        """Persiste perfil de tarjeta y salida de audio en autostart con reintento y nombre estable en wpctl."""
         try:
             cfg_dir = Path.home() / ".config" / "mykos-sos"
             cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -3805,20 +3817,43 @@ class SoundPanel(BasePanel):
                 state["profile"] = profile_id
             if sink_id:
                 state["sink"] = sink_id
+            if sink_label:
+                state["sink_label"] = sink_label
             state["backend"] = self.backend
             state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
-            lines = ["#!/bin/sh", "sleep 2"]
+            lines = [
+                "#!/bin/sh",
+                'mkdir -p "$HOME/.cache"',
+                'exec >> "$HOME/.cache/sos-audio.log" 2>&1',
+                "for _try in 1 2 3 4 5; do",
+                "    sleep 1",
+            ]
             if state.get("backend") == "PulseAudio/PipeWire":
                 if state.get("card") and state.get("profile"):
                     lines.append(
-                        f"pactl set-card-profile {shlex.quote(state['card'])} {shlex.quote(state['profile'])} 2>/dev/null || true"
+                        f"    pactl set-card-profile {shlex.quote(state['card'])} {shlex.quote(state['profile'])} >/dev/null 2>&1 || true"
                     )
-                    lines.append("sleep 0.5")
+                    lines.append("    sleep 0.5")
                 if state.get("sink"):
-                    lines.append(f"pactl set-default-sink {shlex.quote(state['sink'])} 2>/dev/null || true")
-            elif state.get("backend") == "PipeWire (wpctl)" and state.get("sink"):
-                lines.append(f"wpctl set-default {shlex.quote(state['sink'])} 2>/dev/null || true")
+                    lines.append(f"    if pactl set-default-sink {shlex.quote(state['sink'])} >/dev/null 2>&1; then exit 0; fi")
+                else:
+                    lines.append("    exit 0")
+            elif state.get("backend") == "PipeWire (wpctl)" and (state.get("sink_label") or state.get("sink")):
+                s_lbl = shlex.quote(state.get("sink_label") or "")
+                s_id = shlex.quote(state.get("sink") or "")
+                lines.append(
+                    f"    RESOLVED_ID=$(python3 -c 'import re,subprocess,sys; lbl=sys.argv[1]; fb=sys.argv[2]; "
+                    f"out=subprocess.check_output([\"wpctl\",\"status\"],text=True); in_s=False\n"
+                    f"for ln in out.splitlines():\n"
+                    f"    if \"Sinks:\" in ln: in_s=True; continue\n"
+                    f"    if in_s and any(k in ln for k in (\"Sources:\",\"Filters:\",\"Streams:\")): break\n"
+                    f"    m=re.search(r\"(\\d+)\\.\\s+(.+?)(?:\\s+\\[vol:|$)\", ln) if in_s else None\n"
+                    f"    if m and lbl and lbl.lower() in m.group(2).strip().lower(): print(m.group(1)); sys.exit(0)\n"
+                    f"print(fb)' {s_lbl} {s_id} 2>/dev/null)"
+                )
+                lines.append('    if [ -n "$RESOLVED_ID" ] && wpctl set-default "$RESOLVED_ID" >/dev/null 2>&1; then exit 0; fi')
+            lines.append("done")
 
             script_path = cfg_dir / "audio-default.sh"
             script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -3835,13 +3870,14 @@ class SoundPanel(BasePanel):
                 "X-GNOME-Autostart-enabled=true\n",
                 encoding="utf-8",
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            self.win.notify(f"Aviso: no se pudo guardar el autostart de audio: {exc}", "warning")
 
     def on_sink_changed(self, combo):
         if self._updating:
             return
         sink_id = combo.get_active_id()
+        sink_label = (combo.get_active_text() or "").strip()
         if not sink_id:
             return
         if self.backend == "PulseAudio/PipeWire":
@@ -3853,16 +3889,16 @@ class SoundPanel(BasePanel):
                         parts = ln.split()
                         if parts and parts[0].isdigit():
                             run_cmd(["pactl", "move-sink-input", parts[0], sink_id])
-                self._save_audio_autostart(sink_id=sink_id)
-                self.win.notify(f"Salida de audio cambiada y guardada: {combo.get_active_text()}", "info")
+                self._save_audio_autostart(sink_id=sink_id, sink_label=sink_label)
+                self.win.notify(f"Salida de audio cambiada y guardada: {sink_label}", "info")
                 self.refresh()
             else:
                 self.win.notify(f"No se pudo cambiar la salida de audio: {err}", "error")
         elif self.backend == "PipeWire (wpctl)":
             ok, _, err = run_cmd(["wpctl", "set-default", sink_id])
             if ok:
-                self._save_audio_autostart(sink_id=sink_id)
-                self.win.notify(f"Salida de audio cambiada y guardada: {combo.get_active_text()}", "info")
+                self._save_audio_autostart(sink_id=sink_id, sink_label=sink_label)
+                self.win.notify(f"Salida de audio cambiada y guardada: {sink_label}", "info")
                 self.refresh()
             else:
                 self.win.notify(f"No se pudo cambiar la salida de audio: {err}", "error")
@@ -4294,11 +4330,36 @@ class PowerPanel(BasePanel):
         pct = max(5, min(100, int(scale.get_value())))
         run_cmd(["sudo", "-n", "/usr/local/bin/sos-power-helper", "brightness-set", str(pct)], timeout=3)
 
+    @staticmethod
+    def write_dpms_autostart(secs: int, autostart_dir: Path | None = None) -> Path:
+        autostart = autostart_dir if autostart_dir is not None else (Path.home() / ".config" / "autostart")
+        autostart.mkdir(parents=True, exist_ok=True)
+        desktop = autostart / "sos-power-dpms.desktop"
+        if secs <= 0:
+            exec_cmd = 'sh -c "xset s off -dpms >/dev/null 2>&1 || true"'
+        else:
+            s = int(secs)
+            exec_cmd = f'sh -c "xset s {s} >/dev/null 2>&1; xset +dpms >/dev/null 2>&1; xset dpms {s} {s} {s} >/dev/null 2>&1 || true"'
+        desktop.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=MyKOS SOS Screen Blanking (DPMS)\n"
+            f"Exec={exec_cmd}\n"
+            "OnlyShowIn=XFCE;\n"
+            "X-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8",
+        )
+        return desktop
+
     def on_blank_changed(self, combo):
         if self._updating_power:
             return
         secs = int(combo.get_active_id() or "0")
         self._save_power_cfg({"dpms_seconds": secs})
+        try:
+            self.write_dpms_autostart(secs)
+        except OSError:
+            pass
         if secs == 0:
             run_cmd(["xset", "s", "off"])
             run_cmd(["xset", "-dpms"])

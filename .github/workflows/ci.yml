@@ -14,17 +14,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install system dependencies for GTK3/PyGObject, OpenSSL and Zstandard
+      - name: Install system dependencies for GTK3/PyGObject, OpenSSL, Zstandard and ShellCheck
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3 python3-gi gir1.2-gtk-3.0 openssl zstd binutils xz-utils
+          sudo apt-get install -y -qq python3 python3-gi gir1.2-gtk-3.0 openssl zstd binutils xz-utils shellcheck
           python3 --version
           python3 -c "import gi; print('PyGObject OK:', gi.__file__)"
+
+      - name: Lint shell scripts with ShellCheck
+        run: shellcheck -S error sos-iso/*.sh sos-settings/*.sh tools/*.sh kernel/*.sh
 
       - name: Run unit & security test suite
         run: python3 -m unittest discover -s tests -v
 
       - name: Test deterministic OTA package build
-        run: bash tools/build-release.sh 13.0.4-ci
+        run: |
+          CI_VER="$(python3 -c "import json; print(json.load(open('version.json'))['version'])")-ci"
+          bash tools/build-release.sh "$CI_VER"

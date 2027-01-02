@@ -24,10 +24,23 @@ def handle_stop(signum, frame):
 signal.signal(signal.SIGTERM, handle_stop)
 signal.signal(signal.SIGINT, handle_stop)
 
+LLM_KEY_FILE = "/run/sos-llm.key"
+
+
 def check_http(urls):
+    hdrs = {}
+    if os.path.isfile(LLM_KEY_FILE):
+        try:
+            with open(LLM_KEY_FILE, "r", encoding="utf-8") as kf:
+                tok = kf.read().strip()
+                if tok:
+                    hdrs["Authorization"] = f"Bearer {tok}"
+        except OSError:
+            pass
     for url in urls:
         try:
-            with urllib.request.urlopen(url, timeout=4) as r:
+            req = urllib.request.Request(url, headers=hdrs if ":8080/" in url else {})
+            with urllib.request.urlopen(req, timeout=4) as r:
                 if 200 <= r.status < 300:
                     return True, f"HTTP {r.status}"
         except Exception:

@@ -47,7 +47,7 @@ with open(dst, "w", encoding="utf-8") as fh:
 PY
 
 # 2. Suite sos-apps (/opt/sos/apps + /usr/local/bin)
-for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py; do
+for app_py in store.py editor.py centinela-hud.py sos-update.py sos-monitor.py sos-viewer.py sos-screenshot.py sos-archive.py sos-deb.py sos-backup.py sos-appimage.py sos-logs.py; do
     if [ -f "$REPO_ROOT/sos-apps/$app_py" ]; then
         install -m 755 "$REPO_ROOT/sos-apps/$app_py" "$ROOT_OUT/opt/sos/apps/$app_py"
     fi
@@ -61,6 +61,9 @@ ln -sf /opt/sos/apps/sos-viewer.py "$ROOT_OUT/usr/local/bin/sos-viewer"
 ln -sf /opt/sos/apps/sos-screenshot.py "$ROOT_OUT/usr/local/bin/sos-screenshot"
 ln -sf /opt/sos/apps/sos-archive.py "$ROOT_OUT/usr/local/bin/sos-archive"
 ln -sf /opt/sos/apps/sos-deb.py "$ROOT_OUT/usr/local/bin/sos-deb"
+ln -sf /opt/sos/apps/sos-backup.py "$ROOT_OUT/usr/local/bin/sos-backup"
+ln -sf /opt/sos/apps/sos-appimage.py "$ROOT_OUT/usr/local/bin/sos-appimage"
+ln -sf /opt/sos/apps/sos-logs.py "$ROOT_OUT/usr/local/bin/sos-logs"
 
 # 3. Suite sos-settings (/usr/local/bin)
 for s_app in sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock; do
@@ -73,7 +76,7 @@ if [ -f "$REPO_ROOT/sos-settings/sos-dm.sh" ]; then
 fi
 
 # Enlaces espejo en /usr/bin para garantizar disponibilidad universal en PATH
-for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-monitor sos-viewer sos-screenshot sos-archive sos-deb sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock sos-dm; do
+for bin_name in sos-store sos-editor sos-centinela-hud sos-update sos-monitor sos-viewer sos-screenshot sos-archive sos-deb sos-backup sos-appimage sos-logs sos-app-menu sos-power-menu sos-power-helper sos-calendar-panel sos-settings sos-login sos-acpid sos-idle-lock sos-dm; do
     ln -sf "/usr/local/bin/$bin_name" "$ROOT_OUT/usr/bin/$bin_name"
 done
 
@@ -138,7 +141,7 @@ EOF
 # 6. Iconos, lanzadores .desktop y asociaciones MIME por defecto para Thunar
 ICONS_SRC="$REPO_ROOT/sos-settings/assets/icons"
 if [ -d "$ICONS_SRC" ]; then
-    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png; do
+    for ico in sos-installer.png sos-settings.png sos-store.png sos-editor.png sos-centinela.png sos-update.png sos-monitor.png sos-viewer.png sos-screenshot.png sos-archive.png sos-deb.png sos-backup.png sos-appimage.png sos-logs.png; do
         [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$ROOT_OUT/usr/share/pixmaps/$ico"
         [ -f "$ICONS_SRC/$ico" ] && install -m 644 "$ICONS_SRC/$ico" "$ROOT_OUT/usr/share/icons/hicolor/128x128/apps/$ico"
         [ -f "$ICONS_SRC/64x64/$ico" ] && install -m 644 "$ICONS_SRC/64x64/$ico" "$ROOT_OUT/usr/share/icons/hicolor/64x64/apps/$ico"
@@ -239,12 +242,57 @@ MimeType=application/vnd.debian.binary-package;application/x-deb;
 StartupNotify=true
 EOF
 
+cat > "$ROOT_OUT/usr/share/applications/sos-backup.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Copias de Seguridad SOS
+GenericName=Respaldos y Restauración
+Comment=Crea snapshots fechados en memorias USB o discos externos y restaura con seguridad
+Exec=/usr/local/bin/sos-backup
+Icon=/usr/share/pixmaps/sos-backup.png
+Terminal=false
+Categories=System;Utility;Archiving;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-appimage.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Integrador AppImage SOS
+GenericName=Gestor de Aplicaciones AppImage
+Comment=Verifica e integra aplicaciones .AppImage en ~/Applications y el menú de inicio
+Exec=/usr/local/bin/sos-appimage %f
+Icon=/usr/share/pixmaps/sos-appimage.png
+Terminal=false
+Categories=System;PackageManager;Utility;
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;
+StartupNotify=true
+EOF
+
+cat > "$ROOT_OUT/usr/share/applications/sos-logs.desktop" << 'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Registros del Sistema SOS
+GenericName=Visor de Logs y Diagnóstico IA
+Comment=Inspecciona logs de sesión, energía, OTA y kernel con diagnóstico local de Centinela
+Exec=/usr/local/bin/sos-logs
+Icon=/usr/share/pixmaps/sos-logs.png
+Terminal=false
+Categories=System;Monitor;Utility;
+StartupNotify=true
+EOF
+
 chmod 644 "$ROOT_OUT/usr/share/applications"/sos-*.desktop
 
 cat > "$ROOT_OUT/usr/share/applications/mimeapps.list" << 'EOF'
 [Default Applications]
 application/vnd.debian.binary-package=sos-deb.desktop
 application/x-deb=sos-deb.desktop
+application/vnd.appimage=sos-appimage.desktop
+application/x-iso9660-appimage=sos-appimage.desktop
 application/zip=sos-archive.desktop
 application/x-tar=sos-archive.desktop
 application/x-compressed-tar=sos-archive.desktop
@@ -317,26 +365,86 @@ if [ -f /etc/sudoers ]; then
 fi
 mkdir -p /etc/sudoers.d
 cat > /etc/sudoers.d/sos-wheel << 'EOF_WHEEL'
+Cmnd_Alias SOS_POWER_CMDS = \
+    /usr/local/bin/sos-power-helper poweroff, \
+    /usr/local/bin/sos-power-helper reboot, \
+    /usr/local/bin/sos-power-helper suspend, \
+    /usr/local/bin/sos-power-helper brightness-set [0-9]*, \
+    /usr/local/bin/sos-power-helper wifi-recover, \
+    /usr/local/bin/sos-power-helper usb-wifi-eject, \
+    /usr/local/bin/sos-power-helper usb-mount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-umount [a-z0-9]*, \
+    /usr/local/bin/sos-power-helper usb-scan, \
+    /usr/local/bin/sos-power-helper verify-user [a-zA-Z0-9_-]*, \
+    /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
 %wheel ALL=(ALL:ALL) ALL
-%wheel ALL=(root) NOPASSWD: /usr/local/bin/sos-power-helper, /sbin/poweroff, /sbin/reboot, /sbin/halt, /sbin/shutdown
+%wheel ALL=(root) NOPASSWD: SOS_POWER_CMDS
 EOF_WHEEL
 chmod 440 /etc/sudoers.d/sos-wheel 2>/dev/null || true
 
-# Migración OTA v13.0.8: zona horaria válida y convención RTC UTC
-if [ ! -e /etc/localtime ]; then
-    TZ_TARGET="Europe/Madrid"
-    [ -f /etc/timezone ] && TZ_CAND="$(tr -d '\r\n' < /etc/timezone)" && [ -n "$TZ_CAND" ] && TZ_TARGET="$TZ_CAND"
-    if [ -f "/usr/share/zoneinfo/$TZ_TARGET" ]; then
+# Migración OTA: zona horaria validada estrictamente y convención RTC UTC
+TZ_TARGET="Europe/Madrid"
+if [ -f /etc/timezone ]; then
+    TZ_CAND="$(tr -d '\r\n ' < /etc/timezone)"
+    case "$TZ_CAND" in
+        ""|*..*|/*) ;;
+        *)
+            if printf '%s' "$TZ_CAND" | grep -Eq '^[A-Za-z0-9_+/-]+$' && [ -f "/usr/share/zoneinfo/$TZ_CAND" ]; then
+                TZ_TARGET="$TZ_CAND"
+            fi
+            ;;
+    esac
+fi
+if [ -f "/usr/share/zoneinfo/$TZ_TARGET" ]; then
+    CUR_LT="$(readlink -f /etc/localtime 2>/dev/null || true)"
+    if [ ! -e /etc/localtime ] || [ "$CUR_LT" != "/usr/share/zoneinfo/$TZ_TARGET" ]; then
         ln -sf "../usr/share/zoneinfo/$TZ_TARGET" /etc/localtime
-        printf '%s\n' "$TZ_TARGET" > /etc/timezone
-        chmod 644 /etc/timezone
     fi
+    printf '%s\n' "$TZ_TARGET" > /etc/timezone
+    chmod 644 /etc/timezone
 fi
 mkdir -p /etc/sysconfig
 if [ ! -f /etc/sysconfig/clock ]; then
     printf 'UTC=1\nCLOCKPARAMS=\n' > /etc/sysconfig/clock
     chmod 644 /etc/sysconfig/clock
 fi
+
+# Migración OTA: fusionar nuevas asociaciones MIME por defecto en ~/.config/mimeapps.list de usuarios existentes sin pisar sus preferencias
+python3 - << 'PY_MIME' 2>/dev/null || true
+import glob
+from pathlib import Path
+
+sys_mime = Path("/usr/share/applications/mimeapps.list")
+if sys_mime.is_file():
+    defaults = {}
+    for ln in sys_mime.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if s and not s.startswith("[") and "=" in s:
+            k, v = s.split("=", 1)
+            defaults[k.strip()] = v.strip()
+
+    for m_str in glob.glob("/home/*/.config/mimeapps.list") + ["/etc/skel/.config/mimeapps.list"]:
+        mp = Path(m_str)
+        if not mp.is_file() or mp.is_symlink():
+            continue
+        txt = mp.read_text(encoding="utf-8", errors="replace")
+        existing_keys = set()
+        lines = txt.splitlines()
+        for ln in lines:
+            s = ln.strip()
+            if s and not s.startswith("[") and "=" in s:
+                existing_keys.add(s.split("=", 1)[0].strip())
+        missing = [f"{k}={v}" for k, v in defaults.items() if k not in existing_keys]
+        if not missing:
+            continue
+        if "[Default Applications]" not in txt:
+            lines.append("[Default Applications]")
+            lines.extend(missing)
+        else:
+            idx = next((i for i, l in enumerate(lines) if l.strip() == "[Default Applications]"), len(lines) - 1)
+            lines[idx + 1:idx + 1] = missing
+        mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY_MIME
 
 # Migración OTA v13.0.8: poner entrada KMS Nativo como predeterminada en /boot/grub/grub.cfg (con backup)
 if [ -f /boot/grub/grub.cfg ]; then
@@ -373,28 +481,79 @@ if kms_idx is not None:
 PY_GRUB
 fi
 
-# Migración OTA v13.0.8: servicio SysVinit sos-acpid + limpieza de módulos legado
+# Migración OTA v13.0.8+: servicio SysVinit sos-acpid + limpieza de módulos legado
 rm -f /opt/sos/apps/appearance.py /opt/sos/apps/control-center.py /opt/sos/apps/sos-hud.py 2>/dev/null || true
-mkdir -p /etc/rc.d/init.d /etc/rc.d/rc3.d
+mkdir -p /etc/rc.d/init.d
 cat > /etc/rc.d/init.d/sos-acpid << 'EOF_ACPID'
 #!/bin/sh
+### BEGIN INIT INFO
+# Provides:          sos-acpid
+# Required-Start:    $local_fs
+# Required-Stop:     $local_fs
+# Default-Start:     3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Daemon ACPI ligero MyKOS SOS (tapa y botón de encendido)
+### END INIT INFO
+
+PIDFILE="/run/sos-acpid.pid"
+BIN="/usr/local/bin/sos-acpid"
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
 case "$1" in
     start)
-        [ -x /usr/local/bin/sos-acpid ] && /usr/local/bin/sos-acpid >/dev/null 2>&1 &
+        if is_running; then
+            exit 0
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
+        [ -x "$BIN" ] && "$BIN" >/dev/null 2>&1 &
         ;;
     stop)
-        [ -f /run/sos-acpid.pid ] && kill "$(cat /run/sos-acpid.pid)" 2>/dev/null || true
+        if is_running; then
+            pid="$(cat "$PIDFILE" 2>/dev/null)"
+            kill "$pid" 2>/dev/null || true
+            i=0
+            while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+                i=$((i + 1))
+                sleep 0.2
+            done
+        fi
+        rm -f "$PIDFILE" 2>/dev/null || true
         ;;
     restart)
-        "$0" stop; sleep 0.5; "$0" start
+        "$0" stop
+        "$0" start
+        ;;
+    status)
+        if is_running; then
+            echo "sos-acpid activo (PID $(cat "$PIDFILE"))"
+            exit 0
+        fi
+        echo "sos-acpid detenido"
+        exit 3
+        ;;
+    *)
+        echo "Uso: $0 {start|stop|restart|status}"
+        exit 1
         ;;
 esac
 exit 0
 EOF_ACPID
 chmod 755 /etc/rc.d/init.d/sos-acpid 2>/dev/null || true
-ln -sf ../init.d/sos-acpid /etc/rc.d/rc3.d/S85sos-acpid 2>/dev/null || true
-if [ ! -f /run/sos-acpid.pid ] && [ -x /usr/local/bin/sos-acpid ]; then
-    /etc/rc.d/init.d/sos-acpid start 2>/dev/null || true
+for rl in 3 4 5; do
+    mkdir -p "/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "/etc/rc.d/rc${rl}.d/S85sos-acpid" 2>/dev/null || true
+done
+for rl in 0 1 6; do
+    mkdir -p "/etc/rc.d/rc${rl}.d"
+    ln -sf ../init.d/sos-acpid "/etc/rc.d/rc${rl}.d/K15sos-acpid" 2>/dev/null || true
+done
+if [ -x /usr/local/bin/sos-acpid ]; then
+    /etc/rc.d/init.d/sos-acpid restart 2>/dev/null || true
 fi
 
 # Anclar las nuevas utilidades en panel.json de los usuarios existentes sin borrar su personalización
@@ -405,7 +564,10 @@ from pathlib import Path
 new_apps = [
     "sos-update.desktop",
     "sos-monitor.desktop",
+    "sos-backup.desktop",
+    "sos-logs.desktop",
     "sos-deb.desktop",
+    "sos-appimage.desktop",
     "sos-screenshot.desktop",
     "sos-archive.desktop",
     "sos-viewer.desktop",
